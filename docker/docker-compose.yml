@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: recollo-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-recollo}
+      POSTGRES_USER: ${POSTGRES_USER:-recollo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-recollo}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - recollo_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      RECOLLO_DATABASE_URL: postgresql+psycopg://recollo:recollo@postgres:5432/recollo
+      RECOLLO_DATA_DIR: /app/data
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - ../data:/app/data
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.frontend
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+    depends_on:
+      - backend
+
+volumes:
+  recollo_postgres_data:
+

@@ -1,0 +1,1 @@
+"""Knowledge Navigation domain module."""

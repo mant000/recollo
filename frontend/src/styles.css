@@ -1,0 +1,30 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  margin: 0;
+  background: #171717;
+}
+
+@layer components {
+  .workspace-button {
+    @apply border border-[#3a3a3a] bg-[#252526] px-3 py-1.5 text-xs text-zinc-200 hover:bg-[#303030] disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .workspace-icon-button {
+    @apply flex h-8 w-8 items-center justify-center border border-[#3a3a3a] bg-[#252526] text-xs text-zinc-300 hover:bg-[#303030] disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .workspace-pill {
+    @apply border border-[#3a3a3a] bg-[#1b1b1b] px-2 py-1 text-xs text-zinc-400;
+  }
+
+  .workspace-explorer-row {
+    @apply flex h-7 w-full items-center gap-2 text-left text-xs text-zinc-400 hover:bg-[#252526] hover:text-zinc-100;
+  }
+
+  .workspace-folder-icon {
+    @apply h-3 w-4 shrink-0 border border-amber-500/60 bg-amber-500/20;
+  }
+}
