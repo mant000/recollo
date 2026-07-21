@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -42,8 +43,7 @@ class BaseAdapter:
         api_key: str | None,
         model: str,
         messages: list[dict[str, str]],
-        max_tokens: int | None = 64,
-        temperature: float | None = None,
+        max_tokens: int = 64,
         timeout_seconds: float = 30000.0,
     ) -> LLMCallResult:
         raise NotImplementedError
@@ -63,23 +63,8 @@ class BaseAdapter:
     ) -> LLMCallResult:
         raise LLMProviderError("unsupported_api_protocol", f"Provider {self.provider} does not support Responses API.")
 
-def _estimate_message_tokens(messages: list[dict[str, str]]) -> int:
+def _estimate_message_tokens(messages: list[dict[str, Any]]) -> int:
     return sum(estimate_tokens(message.get("content", "")) for message in messages)
-
-
-def _estimate_response_input_tokens(input_items: list[dict[str, Any]]) -> int:
-    total = 0
-    for item in input_items:
-        content = item.get("content")
-        if isinstance(content, str):
-            total += estimate_tokens(content)
-            continue
-        if not isinstance(content, list):
-            continue
-        for part in content:
-            if isinstance(part, dict):
-                total += estimate_tokens(str(part.get("text") or ""))
-    return total
 
 
 class OpenAICompatibleAdapter(BaseAdapter):
@@ -91,7 +76,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
         base_url: str,
         api_key: str | None,
         model: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         max_tokens: int = 64,
         temperature: float | None = None,
         timeout_seconds: float = 30000.0,
@@ -105,6 +90,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
         payload = {
             "model": model,
             "messages": messages,
+            "temperature": 0,
             "max_tokens": max_tokens,
         }
         if temperature is not None:
@@ -127,7 +113,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
         data = response.json()
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
-        content = str(message.get("content") or choice.get("text") or "")
+        content = _extract_text_content(message.get("content") or choice.get("text") or "")
         usage = data.get("usage") or {}
         prompt_tokens = int(usage.get("prompt_tokens") or 0)
         completion_tokens = int(usage.get("completion_tokens") or 0)
@@ -159,7 +145,7 @@ class DoubaoAdapter(OpenAICompatibleAdapter):
         base_url: str,
         api_key: str | None,
         model: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         max_tokens: int = 64,
         temperature: float | None = None,
         timeout_seconds: float = 30000.0,
@@ -259,7 +245,7 @@ class OllamaAdapter(BaseAdapter):
         base_url: str,
         api_key: str | None,
         model: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         max_tokens: int = 64,
         temperature: float | None = None,
         timeout_seconds: float = 30000.0,
@@ -269,7 +255,7 @@ class OllamaAdapter(BaseAdapter):
             url = f"{url}/api/chat"
         payload = {
             "model": model,
-            "messages": messages,
+            "messages": [_ollama_message(message) for message in messages],
             "stream": False,
             "options": {"num_predict": max_tokens},
         }
@@ -292,7 +278,7 @@ class OllamaAdapter(BaseAdapter):
             )
         data = response.json()
         message = data.get("message") or {}
-        content = str(message.get("content") or data.get("response") or "")
+        content = _extract_text_content(message.get("content") or data.get("response") or "")
         prompt_tokens = int(data.get("prompt_eval_count") or 0)
         completion_tokens = int(data.get("eval_count") or 0)
         estimated = False
@@ -320,6 +306,32 @@ def get_adapter(provider: str) -> BaseAdapter:
     if provider == "ollama":
         return OllamaAdapter()
     raise LLMProviderError("unsupported_provider", f"Unsupported provider: {provider}")
+
+
+def _openai_message(message: dict[str, Any]) -> dict[str, Any]:
+    text = _extract_text_content(message.get("content"))
+    image_bytes = message.get("image_bytes")
+    mime_type = message.get("image_mime_type")
+    if not isinstance(image_bytes, (bytes, bytearray)):
+        return {"role": message.get("role"), "content": text}
+    return {
+        "role": message.get("role"),
+        "content": [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": _image_data_url(bytes(image_bytes), mime_type)}},
+        ],
+    }
+
+
+def _ollama_message(message: dict[str, Any]) -> dict[str, Any]:
+    payload = {
+        "role": message.get("role"),
+        "content": _extract_text_content(message.get("content")),
+    }
+    image_bytes = message.get("image_bytes")
+    if isinstance(image_bytes, (bytes, bytearray)):
+        payload["images"] = [base64.b64encode(bytes(image_bytes)).decode("ascii")]
+    return payload
 
 
 def _error_message(response: httpx.Response) -> str:

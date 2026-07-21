@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     max_tokens_per_folder_scope: int = 1200
     context_global_max_files: int = 20
     context_balanced_max_files: int = 8
+    video_subtitle_max_frames: int = 12
+    video_subtitle_frame_interval_seconds: int = 4
+    video_audio_whisper_model: str | None = None
+    video_audio_whisper_language: str = "auto"
+    video_audio_whisper_device: str = "auto"
+    video_audio_whisper_compute_type: str = "default"
 
 
 @lru_cache

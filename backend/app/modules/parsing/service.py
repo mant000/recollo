@@ -63,7 +63,10 @@ def parse_file(db: Session, *, file: File, settings: Settings) -> FileDocument:
             extension=file.extension,
             mime_type=file.mime_type,
         )
-        result = parser.parse(context)
+        if parser.name in {"image", "video"}:
+            result = parser.parse(context, db=db, settings=settings)
+        else:
+            result = parser.parse(context)
 
     return persist_parser_result(db, file=file, result=result, settings=settings)
 

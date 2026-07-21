@@ -6,7 +6,6 @@ import { FolderTreeView } from "../features/file-explorer/FolderTreeView";
 import { getFolderDetail, getFolderTree, refreshFolderScope } from "../features/file-explorer/api";
 import type { FolderDetailResult, FolderNode } from "../features/file-explorer/types";
 import { downloadFile, getAllFileChunks, getFileContent, getFileDetail, listFiles, processFile, uploadFiles } from "../features/files/api";
-import { SUPPORTED_UPLOAD_ACCEPT } from "../features/files/types";
 import type { EvidenceChunk, FileContentResult, HostedFile } from "../features/files/types";
 import type { User } from "../features/auth/types";
 import { getTaskDetail } from "../features/tasks/api";
@@ -506,18 +505,10 @@ export function AIWorkspacePage({ user }: AIWorkspacePageProps) {
           <span className="hidden truncate text-xs text-zinc-400 sm:block">{selectedFolder?.display_path ?? "Workspace Root"}</span>
         </div>
         <div className="flex items-center gap-2">
-          <input
-            ref={fileInputRef}
-            className="hidden"
-            accept={SUPPORTED_UPLOAD_ACCEPT}
-            multiple
-            type="file"
-            onChange={handleFileInput}
-          />
+          <input ref={fileInputRef} className="hidden" multiple type="file" onChange={handleFileInput} />
           <input
             ref={folderInputRef}
             className="hidden"
-            accept={SUPPORTED_UPLOAD_ACCEPT}
             multiple
             type="file"
             onChange={handleFileInput}

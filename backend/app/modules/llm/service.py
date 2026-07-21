@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from datetime import timezone
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -208,7 +209,7 @@ def create_model_connection_test_task(db: Session, *, config: ModelConfig, user:
 def call_chat_completion(
     *,
     config: ModelConfig,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     settings: Settings,
     max_tokens: int | None = 64,
     timeout_seconds: float | None = None,
