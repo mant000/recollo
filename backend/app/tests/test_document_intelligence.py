@@ -2,6 +2,9 @@ from collections.abc import Generator
 import json
 from pathlib import Path
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +22,10 @@ from app.db.session import get_db
 from app.main import create_app
 from app.modules.document_intelligence import service as intelligence_service
 from app.modules.document_intelligence.models import DocumentIntelligenceCard
+from app.modules.document_intelligence.models import FolderDocumentIntelligenceCard
+from app.modules.document_intelligence.runtime import document_intelligence_concurrency_limit
+from app.modules.document_intelligence.runtime import run_with_document_intelligence_model_limit
+from app.modules.document_intelligence.runtime import wait_for_document_intelligence_idle
 from app.modules.files.models import File
 from app.modules.files.service import delete_file
 from app.modules.llm.adapters import LLMCallResult
@@ -99,11 +106,23 @@ def create_active_model(client: TestClient) -> str:
     return response.json()["config"]["id"]
 
 
+def test_document_intelligence_concurrency_limit_uses_model_locality(settings: Settings) -> None:
+    settings.document_intelligence_local_max_concurrency = 2
+    settings.document_intelligence_cloud_max_concurrency = 5
+    local_config = type("Config", (), {"is_local": True})()
+    cloud_config = type("Config", (), {"is_local": False})()
+
+    assert document_intelligence_concurrency_limit(config=local_config, settings=settings) == 2
+    assert document_intelligence_concurrency_limit(config=cloud_config, settings=settings) == 5
+
+
 def run_until_idle(db: Session, settings: Settings, *, limit: int = 10) -> None:
     for _ in range(limit):
         task = run_next_task(db, settings=settings, worker_id="test-worker")
         db.commit()
         if task is None:
+            assert wait_for_document_intelligence_idle(timeout_seconds=10)
+            db.expire_all()
             return
     raise AssertionError("Worker did not become idle.")
 
@@ -118,8 +137,9 @@ def test_parse_queues_document_intelligence_without_source_chunk_contract(
     create_active_model(client)
 
     def fake_call_chat_completion(**kwargs):
-        assert "chunk_id" not in kwargs["messages"][1]["content"]
-        assert "source_chunks" not in kwargs["messages"][1]["content"]
+        combined_prompt = "\n".join(message["content"] for message in kwargs["messages"])
+        assert "chunk_id" not in combined_prompt
+        assert "source_chunks" not in combined_prompt
         return LLMCallResult(
             content=json.dumps(
                 {
@@ -155,6 +175,8 @@ def test_parse_queues_document_intelligence_without_source_chunk_contract(
     )
     assert intelligence_task is not None
     assert intelligence_task.status == "succeeded"
+    assert intelligence_task.result["document_intelligence_mode"] == "batch_full_file"
+    assert intelligence_task.result["filtered_chunk_count"] == 0
 
     card = db_session.scalar(select(DocumentIntelligenceCard).where(DocumentIntelligenceCard.file_id == file_id))
     assert card is not None
@@ -167,14 +189,14 @@ def test_parse_queues_document_intelligence_without_source_chunk_contract(
 
     usage = db_session.get(TokenUsage, card.token_usage_id)
     assert usage is not None
-    assert usage.mode == "document_intelligence"
+    assert usage.mode == "document_intelligence_reduce"
     assert usage.included_file_ids == [file_id]
     assert chunk.id in usage.included_chunk_ids
 
     debug = client.get(f"/api/v1/files/{file_id}/intelligence")
     assert debug.status_code == 200
     assert debug.json()["card"]["status"] == "succeeded"
-    assert debug.json()["token_usage"]["mode"] == "document_intelligence"
+    assert debug.json()["token_usage"]["mode"] == "document_intelligence_reduce"
 
 
 def test_api_background_parse_task_continues_into_document_intelligence(
@@ -222,6 +244,7 @@ def test_api_background_parse_task_continues_into_document_intelligence(
     parse_task_id = upload.json()["tasks"][0]["id"]
 
     run_task_by_id(parse_task_id, settings=settings, worker_id="test-api-upload", bind=db_session.get_bind())
+    assert wait_for_document_intelligence_idle(timeout_seconds=10)
     db_session.expire_all()
 
     parse_task = db_session.get(Task, parse_task_id)
@@ -238,6 +261,104 @@ def test_api_background_parse_task_continues_into_document_intelligence(
     file = db_session.get(File, file_id)
     assert file is not None
     assert file.metadata_["intelligence_status"] == "succeeded"
+
+
+def test_document_intelligence_model_calls_respect_cloud_concurrency_limit(settings: Settings) -> None:
+    settings.document_intelligence_cloud_max_concurrency = 2
+    lock = threading.Lock()
+    active_calls = 0
+    peak_calls = 0
+    call_count = 0
+
+    cloud_config = type("Config", (), {"is_local": False})()
+
+    def fake_call() -> None:
+        nonlocal active_calls, peak_calls, call_count
+        with lock:
+            active_calls += 1
+            peak_calls = max(peak_calls, active_calls)
+        time.sleep(0.12)
+        with lock:
+            active_calls -= 1
+            call_count += 1
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [
+            executor.submit(
+                run_with_document_intelligence_model_limit,
+                config=cloud_config,
+                settings=settings,
+                call=fake_call,
+            )
+            for _ in range(4)
+        ]
+        for future in futures:
+            future.result()
+
+    assert call_count == 4
+    assert peak_calls == 2
+
+
+def test_document_intelligence_refreshes_folder_level_card_after_files_succeed(
+    client: TestClient,
+    db_session: Session,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_admin(client)
+    create_active_model(client)
+
+    def fake_call_chat_completion(**kwargs):
+        return LLMCallResult(
+            content=json.dumps(
+                {
+                    "card_markdown": "# Document Intelligence Card\n\n## Summary\nA navigation card.",
+                    "document_type": "note",
+                    "topics": ["navigation"],
+                    "entities": [],
+                    "time_range": {},
+                    "possible_questions": [],
+                    "high_value_sections": [],
+                    "relationship_hints": [],
+                    "authority_hint": "candidate",
+                    "confidence": 0.7,
+                }
+            ),
+            provider=kwargs["config"].provider,
+            model=kwargs["config"].model_name,
+            latency_ms=7,
+            prompt_tokens=5,
+            completion_tokens=4,
+            total_tokens=9,
+            token_is_estimated=True,
+        )
+
+    monkeypatch.setattr(intelligence_service.llm_service, "call_chat_completion", fake_call_chat_completion)
+
+    upload = client.post(
+        "/api/v1/files/upload",
+        data={"relative_paths": ["cohort/a.txt", "cohort/b.txt"]},
+        files=[
+            ("files", ("a.txt", b"file a content", "text/plain")),
+            ("files", ("b.txt", b"file b content", "text/plain")),
+        ],
+    )
+    assert upload.status_code == 200
+    folder_id = upload.json()["files"][0]["folder_id"]
+
+    run_until_idle(db_session, settings, limit=20)
+
+    folder_card = db_session.scalar(
+        select(FolderDocumentIntelligenceCard).where(FolderDocumentIntelligenceCard.folder_node_id == folder_id)
+    )
+    assert folder_card is not None
+    assert folder_card.status == "succeeded"
+    assert folder_card.file_count == 2
+    assert folder_card.manifest is not None
+    assert folder_card.manifest["file_count"] == 2
+    assert len(folder_card.manifest["files"]) == 2
+    assert folder_card.source_file_ids and len(folder_card.source_file_ids) == 2
+    assert "a.txt" in (folder_card.card_markdown or "")
+    assert "b.txt" in (folder_card.card_markdown or "")
 
 
 def test_document_intelligence_accepts_plain_markdown_without_source_chunks(
@@ -284,6 +405,78 @@ def test_document_intelligence_accepts_plain_markdown_without_source_chunks(
     assert card.status == "succeeded"
     assert "A plain Markdown card is enough" in card.summary
     assert card.high_value_sections == []
+
+
+def test_document_intelligence_accepts_chinese_key_json_card(
+    client: TestClient,
+    db_session: Session,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_admin(client)
+    create_active_model(client)
+
+    def fake_call_chat_completion(**kwargs):
+        combined_prompt = "\n".join(message["content"] for message in kwargs["messages"])
+        assert "chunk_id" not in combined_prompt
+        assert "source_chunks" not in combined_prompt
+        return LLMCallResult(
+            content=json.dumps(
+                {
+                    "摘要": "这是一份学生自我成长报告分析。",
+                    "关键事实": ["负性事件评分为2分", "人际关系评分为3分"],
+                    "后续问答价值": "可用于后续对评分、排名和风险点进行跨文件比较。",
+                },
+                ensure_ascii=False,
+            ),
+            provider=kwargs["config"].provider,
+            model=kwargs["config"].model_name,
+            latency_ms=8,
+            prompt_tokens=5,
+            completion_tokens=4,
+            total_tokens=9,
+            token_is_estimated=True,
+        )
+
+    monkeypatch.setattr(intelligence_service.llm_service, "call_chat_completion", fake_call_chat_completion)
+
+    upload = client.post(
+        "/api/v1/files/upload",
+        files=[("files", ("kimi-card.txt", "学生报告内容".encode("utf-8"), "text/plain"))],
+    )
+    assert upload.status_code == 200
+    file_id = upload.json()["files"][0]["id"]
+
+    run_until_idle(db_session, settings)
+
+    card = db_session.scalar(select(DocumentIntelligenceCard).where(DocumentIntelligenceCard.file_id == file_id))
+    assert card is not None
+    assert card.status == "succeeded"
+    assert "## 摘要" in card.summary
+    assert "负性事件评分为2分" in card.summary
+    assert "后续对评分、排名和风险点" in card.summary
+    assert card.high_value_sections == []
+
+
+def test_document_intelligence_batch_result_accepts_chinese_keys() -> None:
+    result = intelligence_service.parse_document_intelligence_batch_result(
+        json.dumps(
+            {
+                "摘要": "本批次包含核心评分信息。",
+                "关键事实": ["情绪调节方式评分4分"],
+                "指标": ["人际关系评分3分"],
+                "后续问题": ["可比较该学生与其他学生排名"],
+            },
+            ensure_ascii=False,
+        ),
+        batch_index=2,
+    )
+
+    assert result["batch_index"] == 2
+    assert "本批次包含核心评分信息" in result["batch_summary"]
+    assert result["facts"] == ["情绪调节方式评分4分"]
+    assert result["metrics"] == ["人际关系评分3分"]
+    assert result["possible_questions"] == ["可比较该学生与其他学生排名"]
 
 
 def test_deleted_file_intelligence_task_is_canceled_and_legacy_queue_keeps_moving(
@@ -500,25 +693,38 @@ def test_document_intelligence_reads_long_file_in_batches_before_reducing_card(
     init_admin(client)
     create_active_model(client)
     settings.document_intelligence_max_tokens_per_file = 40
+    settings.document_intelligence_cloud_max_concurrency = 3
+    lock = threading.Lock()
     batch_call_count = 0
     reduce_call_count = 0
+    active_batch_calls = 0
+    peak_batch_calls = 0
 
     def fake_call_chat_completion(**kwargs):
-        nonlocal batch_call_count, reduce_call_count
+        nonlocal batch_call_count, reduce_call_count, active_batch_calls, peak_batch_calls
+        combined_prompt = "\n".join(message["content"] for message in kwargs["messages"])
+        assert "chunk_id" not in combined_prompt
+        assert "source_chunks" not in combined_prompt
         system = kwargs["messages"][0]["content"]
-        assert "chunk_id" not in kwargs["messages"][1]["content"]
-        assert "source_chunks" not in kwargs["messages"][1]["content"]
         user_payload = json.loads(kwargs["messages"][1]["content"])
         if "batch_results" in user_payload:
-            reduce_call_count += 1
+            with lock:
+                reduce_call_count += 1
+                assert active_batch_calls == 0
             content = {
                 "card_markdown": "Long Alpha document card synthesized from all batches.",
                 "document_type": "long_note",
             }
         elif "batch_chunks" in user_payload:
-            batch_call_count += 1
+            with lock:
+                batch_call_count += 1
+                active_batch_calls += 1
+                peak_batch_calls = max(peak_batch_calls, active_batch_calls)
             batch_chunks = user_payload["batch_chunks"]
             assert all("_chunk_id" not in item for item in batch_chunks)
+            time.sleep(0.08)
+            with lock:
+                active_batch_calls -= 1
             content = {"batch_markdown": f"Batch {user_payload['batch']['batch_index']} summary."}
         else:
             raise AssertionError(f"Unexpected LLM call: {system}")
@@ -559,6 +765,7 @@ def test_document_intelligence_reads_long_file_in_batches_before_reducing_card(
     assert task.result["coverage_policy"] == "all_file_chunks_read_in_token_safe_batches"
     assert task.result["batch_count"] >= 2
     assert batch_call_count >= 2
+    assert peak_batch_calls >= 2
     assert reduce_call_count == 1
     modes = {
         usage.mode

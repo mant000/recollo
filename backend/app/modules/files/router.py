@@ -204,7 +204,14 @@ def upload_files(
         db.commit()
         task_bind = db.get_bind()
         for task in tasks:
-            background_tasks.add_task(run_task_by_id, task.id, settings=settings, worker_id="api-upload", bind=task_bind)
+            background_tasks.add_task(
+                run_task_by_id,
+                task.id,
+                settings=settings,
+                worker_id="api-upload",
+                bind=task_bind,
+                handoff_document_intelligence=True,
+            )
     except FileServiceError as exc:
         db.rollback()
         write_audit_log(
@@ -255,7 +262,14 @@ def process_file(
     task = ensure_parse_task(db, file=file, user=current_user)
     db.commit()
     if task.status == "queued":
-        background_tasks.add_task(run_task_by_id, task.id, settings=settings, worker_id="api-process", bind=db.get_bind())
+        background_tasks.add_task(
+            run_task_by_id,
+            task.id,
+            settings=settings,
+            worker_id="api-process",
+            bind=db.get_bind(),
+            handoff_document_intelligence=True,
+        )
     return {"task": TaskSummary.model_validate(task)}
 
 

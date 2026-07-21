@@ -12,6 +12,7 @@ import {
   processFile,
   uploadFiles,
 } from "../features/files/api";
+import { SUPPORTED_UPLOAD_ACCEPT } from "../features/files/types";
 import type { EvidenceChunk, FileContentResult, HostedFile } from "../features/files/types";
 import type { User } from "../features/auth/types";
 
@@ -295,6 +296,7 @@ export function FilesPage({ user }: FilesPageProps) {
         >
           <input
             className="hidden"
+            accept={SUPPORTED_UPLOAD_ACCEPT}
             multiple
             type="file"
             onChange={(event) => addSelected(Array.from(event.currentTarget.files ?? []))}
@@ -327,6 +329,7 @@ export function FilesPage({ user }: FilesPageProps) {
           <input
             ref={folderInputRef}
             className="hidden"
+            accept={SUPPORTED_UPLOAD_ACCEPT}
             multiple
             type="file"
             onChange={(event) => addSelected(Array.from(event.currentTarget.files ?? []))}

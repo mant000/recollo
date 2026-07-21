@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import as_completed
 from decimal import Decimal
 from typing import Any
 
@@ -9,9 +13,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.modules.folder_scope.models import FolderNode
 from app.modules.document_intelligence.models import DocumentIntelligenceCard
+from app.modules.document_intelligence.models import FolderDocumentIntelligenceCard
+from app.modules.document_intelligence import runtime as intelligence_runtime
 from app.modules.files.models import File
+from app.modules.folder_scope.models import FolderNode
 from app.modules.folder_scope.models import FolderScopeBlock
 from app.modules.folder_scope.service import user_can_access_folder
 from app.modules.folder_scope.service import visible_files_for_folder_subtree
@@ -21,6 +27,7 @@ from app.modules.llm.budget import build_prompt_budget
 from app.modules.parsing.chunking import estimate_tokens
 from app.modules.parsing.models import Chunk
 from app.modules.parsing.models import FileDocument
+from app.modules.context_assembly.service import format_card_value
 from app.modules.prompts.parsing import parse_model_object
 from app.modules.prompts.service import get_active_prompt
 from app.modules.tasks.models import Task
@@ -37,35 +44,18 @@ class DocumentIntelligenceError(ValueError):
 DOCUMENT_INTELLIGENCE_BATCH_MODE = "document_intelligence_batch"
 DOCUMENT_INTELLIGENCE_REDUCE_MODE = "document_intelligence_reduce"
 DOCUMENT_CARD_OUTPUT_CONTRACT = """
-输出必须是一个可解析对象，只允许一个根对象，不要输出前言、解释或额外文本。
-根对象必须包含且只需重点保证以下字段：
-{
-  "card_markdown": "# 文档理解卡\\n\\n## 摘要\\n...\\n\\n## 关键词\\n...\\n\\n## 关键事实与指标\\n...\\n\\n## 后续问答价值\\n...\\n\\n## 建议重点阅读位置\\n...",
-  "source_chunks": [
-    {
-      "chunk_id": "必须原样复制输入中的真实 chunk_id",
-      "reason": "说明该 chunk 为什么支撑这张理解卡"
-    }
-  ]
-}
-严格要求：
-1. card_markdown 使用中文 Markdown，作为给后续模型阅读的文档理解卡正文。
-2. source_chunks 至少包含 1 个对象。
-3. source_chunks[].chunk_id 必须原样复制输入中的 chunk_id，不要使用 chunk_index 代替，不要编造 chunk_id。
-4. 如果多个 chunk 都支撑理解卡，应全部列入 source_chunks。
-5. 其它分析内容全部写进 card_markdown，不要为了拆字段而牺牲可读性。
-"""
-
-DOCUMENT_CARD_OUTPUT_CONTRACT = """
 Document Intelligence Card output contract:
 
-Preferred output is one parsable object:
+Preferred output is plain Chinese Markdown. JSON is optional; if you use JSON,
+put the whole card body in:
 {
   "card_markdown": "# Document Intelligence Card\\n\\n## Summary\\n...\\n\\n## Key points\\n...\\n\\n## Ask value\\n..."
 }
 
-Only card_markdown is required. Plain Markdown is also acceptable and will be stored as card_markdown.
-This stage only writes the document understanding card. Keep all analysis in card_markdown.
+Useful sections: summary, key facts and metrics, entities, timeline, risks,
+possible future questions, and suggested reading areas.
+This stage only writes reusable document navigation memory. Do not create final
+answer evidence bindings here.
 """
 
 
@@ -163,6 +153,249 @@ def candidate_files_for_intelligence_rebuild(db: Session, *, user: User, folder_
     ]
 
 
+def load_document_cards_for_files(db: Session, *, files: list[File]) -> dict[str, DocumentIntelligenceCard]:
+    file_ids = [file.id for file in files]
+    if not file_ids:
+        return {}
+    cards = db.scalars(
+        select(DocumentIntelligenceCard)
+        .where(DocumentIntelligenceCard.file_id.in_(file_ids), DocumentIntelligenceCard.status == "succeeded")
+        .order_by(DocumentIntelligenceCard.confidence.desc().nullslast())
+    ).all()
+    return {card.file_id: card for card in cards}
+
+
+def get_folder_document_intelligence_card(
+    db: Session,
+    *,
+    folder_node_id: str,
+    succeeded_only: bool = True,
+) -> FolderDocumentIntelligenceCard | None:
+    filters = [FolderDocumentIntelligenceCard.folder_node_id == folder_node_id]
+    if succeeded_only:
+        filters.append(FolderDocumentIntelligenceCard.status == "succeeded")
+    return db.scalar(
+        select(FolderDocumentIntelligenceCard)
+        .where(*filters)
+        .order_by(FolderDocumentIntelligenceCard.updated_at.desc())
+        .limit(1)
+    )
+
+
+def refresh_folder_document_intelligence_cards_for_file(
+    db: Session,
+    *,
+    file: File,
+    user: User | None,
+) -> list[FolderDocumentIntelligenceCard]:
+    if not file.folder_node_id:
+        return []
+    actor = user or db.get(User, file.uploaded_by)
+    if not actor:
+        return []
+
+    folder = db.get(FolderNode, file.folder_node_id)
+    if not folder:
+        return []
+
+    current: FolderNode | None = folder
+    bind = db.get_bind()
+    if intelligence_runtime.database_requires_serial_task_execution(bind):
+        while current:
+            refresh_folder_document_intelligence_card(db, folder=current, user=actor)
+            current = db.get(FolderNode, current.parent_id) if current.parent_id else None
+        return []
+    while current:
+        intelligence_runtime.enqueue_folder_document_intelligence_refresh(
+            folder_node_id=current.id,
+            user_id=actor.id,
+            bind=bind,
+        )
+        current = db.get(FolderNode, current.parent_id) if current.parent_id else None
+    return []
+
+
+def refresh_folder_document_intelligence_card(
+    db: Session,
+    *,
+    folder: FolderNode,
+    user: User,
+) -> FolderDocumentIntelligenceCard | None:
+    files = visible_files_for_folder_subtree(db, folder=folder, user=user)
+    if not files:
+        existing = get_folder_document_intelligence_card(db, folder_node_id=folder.id, succeeded_only=False)
+        if not existing:
+            return None
+        artifact = build_folder_document_intelligence_artifact(folder=folder, files=[], cards={})
+        existing.status = "skipped"
+        existing.card_markdown = artifact["card_markdown"]
+        existing.manifest = artifact["manifest"]
+        existing.file_count = 0
+        existing.source_file_ids = []
+        existing.source_card_ids = []
+        existing.version_hash = artifact["version_hash"]
+        existing.error_message = "Folder has no visible files."
+        db.flush()
+        return existing
+
+    cards = load_document_cards_for_files(db, files=files)
+    artifact = build_folder_document_intelligence_artifact(folder=folder, files=files, cards=cards)
+    card = get_folder_document_intelligence_card(db, folder_node_id=folder.id, succeeded_only=False)
+    if not card:
+        card = FolderDocumentIntelligenceCard(folder_node_id=folder.id, status="pending")
+        db.add(card)
+    card.folder_scope_block_id = get_folder_scope_block_id_for_folder(db, folder=folder)
+    card.status = "succeeded"
+    card.card_markdown = artifact["card_markdown"]
+    card.manifest = artifact["manifest"]
+    card.file_count = artifact["file_count"]
+    card.source_file_ids = artifact["source_file_ids"]
+    card.source_card_ids = artifact["source_card_ids"]
+    card.version_hash = artifact["version_hash"]
+    card.error_message = None
+    db.flush()
+    return card
+
+
+def build_folder_document_intelligence_artifact(
+    *,
+    folder: FolderNode | None,
+    files: list[File],
+    cards: dict[str, DocumentIntelligenceCard],
+) -> dict[str, Any]:
+    ordered_files = sorted(
+        files,
+        key=lambda file: (
+            coerce_text(file.display_path).lower(),
+            coerce_text(file.original_name).lower(),
+            file.id,
+        ),
+    )
+    entries = [build_folder_document_intelligence_file_entry(file=file, card=cards.get(file.id)) for file in ordered_files]
+    status_counts = Counter(entry["card_status"] or entry["file_status"] or "unknown" for entry in entries)
+    manifest = {
+        "folder_id": folder.id if folder else None,
+        "folder_name": folder.name if folder else "workspace",
+        "folder_path": folder.display_path if folder else "workspace",
+        "file_count": len(entries),
+        "card_count": sum(1 for entry in entries if entry["card_status"] == "succeeded"),
+        "status_counts": dict(status_counts),
+        "files": entries,
+    }
+    card_markdown = render_folder_document_intelligence_markdown(folder=folder, manifest=manifest)
+    version_hash = hashlib.sha256(json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    source_file_ids = [entry["file_id"] for entry in entries]
+    source_card_ids = [entry["card_id"] for entry in entries if entry.get("card_id")]
+    return {
+        "folder_id": manifest["folder_id"],
+        "folder_name": manifest["folder_name"],
+        "folder_path": manifest["folder_path"],
+        "file_count": manifest["file_count"],
+        "card_count": manifest["card_count"],
+        "status_counts": manifest["status_counts"],
+        "files": manifest["files"],
+        "manifest": manifest,
+        "card_markdown": card_markdown,
+        "version_hash": version_hash,
+        "source_file_ids": source_file_ids,
+        "source_card_ids": source_card_ids,
+    }
+
+
+def render_folder_document_intelligence_markdown(*, folder: FolderNode | None, manifest: dict[str, Any]) -> str:
+    lines = [
+        "# 文件夹文档理解文件",
+        "",
+        "## 范围",
+        f"- 文件夹：{manifest.get('folder_path') or 'workspace'}",
+        f"- 文件数：{manifest.get('file_count') or 0}",
+        f"- 已生成卡片数：{manifest.get('card_count') or 0}",
+        f"- 状态分布：{json.dumps(manifest.get('status_counts') or {}, ensure_ascii=False)}",
+    ]
+    if folder and folder.scope_block:
+        lines.append(f"- 目录说明：{folder.scope_block.scope_name}")
+    lines.extend(["", "## 文件卡片"])
+    files = manifest.get("files") if isinstance(manifest.get("files"), list) else []
+    if not files:
+        lines.append("- 当前范围内没有可用文件。")
+        return "\n".join(lines).strip()
+
+    for index, entry in enumerate(files, start=1):
+        lines.append("")
+        lines.append(f"### {index}. {entry.get('file_name') or entry.get('file_id')}")
+        lines.append(f"- 文件ID：{entry.get('file_id') or ''}")
+        lines.append(f"- 路径：{entry.get('display_path') or entry.get('folder_path') or ''}")
+        lines.append(f"- 状态：{entry.get('card_status') or entry.get('file_status') or 'unknown'}")
+        lines.append(f"- 摘要：{entry.get('summary') or ''}")
+        if entry.get("document_type"):
+            lines.append(f"- 类型：{entry.get('document_type')}")
+        if entry.get("topics"):
+            lines.append(f"- 主题：{format_card_value(entry.get('topics'))}")
+        if entry.get("entities"):
+            lines.append(f"- 实体：{format_card_value(entry.get('entities'))}")
+        if entry.get("time_range"):
+            lines.append(f"- 时间范围：{format_card_value(entry.get('time_range'))}")
+        if entry.get("possible_questions"):
+            lines.append(f"- 可继续追问：{format_card_value(entry.get('possible_questions'))}")
+        if entry.get("relationship_hints"):
+            lines.append(f"- 关系提示：{format_card_value(entry.get('relationship_hints'))}")
+        if entry.get("authority_hint"):
+            lines.append(f"- 可信度提示：{entry.get('authority_hint')}")
+        if entry.get("confidence") is not None:
+            lines.append(f"- 置信度：{entry.get('confidence')}")
+    return "\n".join(lines).strip()
+
+
+def build_folder_document_intelligence_file_entry(
+    *,
+    file: File,
+    card: DocumentIntelligenceCard | None,
+) -> dict[str, Any]:
+    document = file.document
+    return {
+        "file_id": file.id,
+        "file_name": file.original_name,
+        "display_path": file.display_path,
+        "folder_id": file.folder_node_id,
+        "folder_path": file.folder_node.display_path if file.folder_node else None,
+        "file_status": file.file_status,
+        "parse_status": document.parse_status if document else None,
+        "card_id": card.id if card else None,
+        "card_status": card.status if card else None,
+        "summary": coerce_text(card.summary)[:1800] if card and card.summary else None,
+        "document_type": card.document_type if card else None,
+        "topics": card.topics if card else None,
+        "entities": card.entities if card else None,
+        "time_range": card.time_range if card else None,
+        "possible_questions": compact_entries(card.possible_questions, limit=8) if card and card.possible_questions else [],
+        "relationship_hints": compact_entries(card.relationship_hints, limit=8) if card and isinstance(card.relationship_hints, list) else card.relationship_hints if card else None,
+        "authority_hint": card.authority_hint if card else None,
+        "confidence": float(card.confidence) if card and card.confidence is not None else None,
+        "updated_at": card.updated_at.isoformat() if card and card.updated_at else None,
+        "modified_at": (file.modified_at or file.uploaded_at).isoformat() if (file.modified_at or file.uploaded_at) else None,
+    }
+
+
+def compact_entries(value: Any, *, limit: int) -> list[Any]:
+    if not isinstance(value, list):
+        return []
+    compacted: list[Any] = []
+    for item in value[:limit]:
+        if isinstance(item, (str, int, float, bool)) or item is None:
+            compacted.append(item)
+        elif isinstance(item, dict):
+            compacted.append(
+                {
+                    key: item[key]
+                    for key in ("label", "reason", "topic", "text", "name", "value", "claim")
+                    if item.get(key) is not None
+                }
+            )
+        else:
+            compacted.append(coerce_text(item))
+    return compacted
+
+
 def upsert_pending_card(db: Session, *, file: File, document: FileDocument, task: Task) -> DocumentIntelligenceCard:
     card = get_card_for_file(db, file_id=file.id)
     folder_scope_block_id = get_folder_scope_block_id(db, file=file)
@@ -248,6 +481,25 @@ def strip_document_card_source_instructions(prompt_content: str) -> str:
     return "\n".join(kept).strip()
 
 
+def call_document_intelligence_completion(
+    *,
+    config,
+    messages: list[dict[str, str]],
+    settings: Settings,
+    max_tokens: int,
+):
+    return intelligence_runtime.run_with_document_intelligence_model_limit(
+        config=config,
+        settings=settings,
+        call=lambda: llm_service.call_chat_completion(
+            config=config,
+            messages=messages,
+            settings=settings,
+            max_tokens=max_tokens,
+        ),
+    )
+
+
 def run_document_intelligence_task(db: Session, *, task: Task, settings: Settings) -> Task:
     file = task.file
     if not file:
@@ -297,114 +549,17 @@ def run_document_intelligence_task(db: Session, *, task: Task, settings: Setting
     prompt = get_active_prompt(db, prompt_type="document_intelligence")
     prompt_version = prompt.version if prompt else 1
     context = build_document_intelligence_context(db, file=file, document=document, settings=settings)
-    if context["filtered_chunks"]:
-        return run_batched_document_intelligence_task(
-            db,
-            task=task,
-            card=card,
-            file=file,
-            document=document,
-            config=config,
-            prompt_content=strip_document_card_source_instructions(prompt.content if prompt else ""),
-            prompt_version=prompt_version,
-            context=context,
-            settings=settings,
-        )
-    prompt_text = render_document_card_prompt(
-        file=file,
-        context=context,
-        prompt_content=prompt.content if prompt else "",
-    )
-    prompt_text = f"{prompt_text}\n\n{DOCUMENT_CARD_OUTPUT_CONTRACT}"
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "你正在为 Recollo（拾卷）生成后台文档理解卡。请遵循用户提示词，输出可解析的结构化对象；"
-                "允许使用严格 JSON，也允许使用类似 { key:\"value\" } 的字段块。"
-                "文档理解卡用于知识导航、上下文组织和跨文件理解，不是最终答案，也不是最终证据。"
-                "important_sections 中任何定位项都应尽量引用输入中真实存在的 chunk_id 或 chunk_index。"
-            ),
-        },
-        {"role": "user", "content": prompt_text},
-    ]
-    messages[0]["content"] = (
-        "You generate background Document Intelligence Cards for Recollo. "
-        "This is long-term navigation memory for later Ask flows, not a final answer. "
-        "Return plain Markdown or one parsable object with card_markdown."
-    )
-
-    try:
-        result = llm_service.call_chat_completion(
-            config=config,
-            messages=messages,
-            settings=settings,
-            max_tokens=settings.document_intelligence_max_output_tokens,
-        )
-    except LLMProviderError as exc:
-        usage = record_failed_llm_call(db, task=task, config=config, messages=messages, code=exc.code, message=exc.message)
-        card.token_usage_id = usage.id
-        card.model_config_id = config.id
-        return mark_failed(db, task=task, card=card, file=file, code=exc.code, message=exc.message)
-    except Exception as exc:
-        usage = record_failed_llm_call(db, task=task, config=config, messages=messages, code="document_intelligence_failed", message=str(exc))
-        card.token_usage_id = usage.id
-        card.model_config_id = config.id
-        return mark_failed(db, task=task, card=card, file=file, code="document_intelligence_failed", message=str(exc))
-
-    cost = estimate_cost(
-        price_config=config.price_config,
-        prompt_tokens=result.prompt_tokens,
-        context_tokens=context["context_tokens"],
-        completion_tokens=result.completion_tokens,
-    )
-    usage = record_token_usage(
-        db,
-        task_id=task.id,
-        user_id=task.user_id,
-        provider=config.provider,
-        model=config.model_name,
-        mode="document_intelligence",
-        prompt_tokens=result.prompt_tokens,
-        context_tokens=context["context_tokens"],
-        completion_tokens=result.completion_tokens,
-        total_tokens=result.total_tokens,
-        token_is_estimated=result.token_is_estimated,
-        latency_ms=result.latency_ms,
-        estimated_cost=cost,
-        included_folder_ids=context["included_folder_ids"],
-        included_file_ids=[file.id],
-        included_chunk_ids=context["candidate_chunk_ids"],
-        filtered_chunks=context["filtered_chunks"],
-        success=True,
-    )
-
-    try:
-        payload = parse_document_card_payload(result.content)
-        anchors = document_card_attention_anchors(
-            payload,
-            candidate_chunks=context["candidate_chunks"],
-            file=file,
-            document=document,
-        )
-    except Exception as exc:
-        card.model_config_id = config.id
-        card.prompt_version = prompt_version
-        card.token_usage_id = usage.id
-        return mark_failed(db, task=task, card=card, file=file, code="invalid_model_output", message=str(exc))
-
-    return finalize_document_intelligence_card(
+    return run_batched_document_intelligence_task(
         db,
         task=task,
         card=card,
         file=file,
-        payload=payload,
-        anchors=anchors,
-        config_id=config.id,
+        document=document,
+        config=config,
+        prompt_content=strip_document_card_source_instructions(prompt.content if prompt else ""),
         prompt_version=prompt_version,
-        usage=usage,
-        filtered_chunk_count=len(context["filtered_chunks"]),
-        mode="single_pass",
+        context=context,
+        settings=settings,
     )
 
 
@@ -455,6 +610,11 @@ def finalize_document_intelligence_card(
     task.error_code = None
     task.error_message = None
     set_file_intelligence_status(file, "succeeded")
+    refresh_folder_document_intelligence_cards_for_file(
+        db,
+        file=file,
+        user=db.get(User, task.user_id) if task.user_id else None,
+    )
     db.flush()
     return task
 
@@ -484,47 +644,106 @@ def run_batched_document_intelligence_task(
         max_chunk_tokens=max(batch_prompt_budget // 2, 800),
     )
     batches = build_document_intelligence_batches(chunk_payloads=chunk_payloads, target_tokens=batch_prompt_budget)
-    batch_results: list[dict[str, Any]] = []
-    batch_usage_ids: list[str] = []
+    batch_specs: list[dict[str, Any]] = []
+    for index, batch in enumerate(batches):
+        batch_specs.append(
+            {
+                "batch_index": index + 1,
+                "batch_count": len(batches),
+                "batch": batch,
+                "messages": build_document_intelligence_batch_messages(
+                    file=file,
+                    document=document,
+                    document_payload=context["document_payload"],
+                    batch=batch,
+                    batch_index=index + 1,
+                    batch_count=len(batches),
+                ),
+            }
+        )
+
+    batch_runs: list[dict[str, Any]] = []
+    batch_failure: tuple[dict[str, Any], Exception] | None = None
+
+    def execute_batch(spec: dict[str, Any]) -> dict[str, Any]:
+        result = call_document_intelligence_completion(
+            config=config,
+            messages=spec["messages"],
+            settings=settings,
+            max_tokens=min(settings.document_intelligence_max_output_tokens, 1000),
+        )
+        return {
+            "spec": spec,
+            "result": result,
+            "parsed": parse_document_intelligence_batch_result(result.content, batch_index=spec["batch_index"]),
+        }
+
+    batch_concurrency = max(1, min(len(batch_specs), intelligence_runtime.document_intelligence_concurrency_limit(config=config, settings=settings)))
     try:
-        for index, batch in enumerate(batches):
-            messages = build_document_intelligence_batch_messages(
-                file=file,
-                document=document,
-                document_payload=context["document_payload"],
-                batch=batch,
-                batch_index=index + 1,
-                batch_count=len(batches),
-            )
-            result = llm_service.call_chat_completion(
-                config=config,
-                messages=messages,
-                settings=settings,
-                max_tokens=min(settings.document_intelligence_max_output_tokens, 1000),
-            )
-            usage = record_document_intelligence_usage(
-                db,
-                task=task,
-                config=config,
-                messages=messages,
-                result=result,
-                mode=DOCUMENT_INTELLIGENCE_BATCH_MODE,
-                context_tokens=sum(int(item.get("token_count_estimate") or 0) for item in batch),
-                included_file_ids=[file.id],
-                included_chunk_ids=unique_texts(item.get("_chunk_id") for item in batch),
-            )
-            batch_usage_ids.append(usage.id)
-            batch_results.append(parse_document_intelligence_batch_result(result.content, batch_index=index + 1))
-    except LLMProviderError as exc:
-        usage = record_failed_llm_call(db, task=task, config=config, messages=messages, code=exc.code, message=exc.message)
-        card.token_usage_id = usage.id
-        card.model_config_id = config.id
-        return mark_failed(db, task=task, card=card, file=file, code=exc.code, message=exc.message)
+        with ThreadPoolExecutor(max_workers=batch_concurrency, thread_name_prefix="recollo-di-batch") as executor:
+            future_map = {executor.submit(execute_batch, spec): spec for spec in batch_specs}
+            for future in as_completed(future_map):
+                spec = future_map[future]
+                try:
+                    batch_runs.append(future.result())
+                except LLMProviderError as exc:
+                    batch_failure = (spec, exc)
+                    break
+                except Exception as exc:
+                    batch_failure = (spec, exc)
+                    break
     except Exception as exc:
-        usage = record_failed_llm_call(db, task=task, config=config, messages=messages if "messages" in locals() else [], code="document_intelligence_failed", message=str(exc))
+        usage = record_failed_llm_call(
+            db,
+            task=task,
+            config=config,
+            messages=batch_specs[0]["messages"] if batch_specs else [],
+            code="document_intelligence_failed",
+            message=str(exc),
+        )
         card.token_usage_id = usage.id
         card.model_config_id = config.id
         return mark_failed(db, task=task, card=card, file=file, code="document_intelligence_failed", message=str(exc))
+
+    batch_results: list[dict[str, Any]] = []
+    batch_usage_ids: list[str] = []
+    for run in sorted(batch_runs, key=lambda item: item["parsed"]["batch_index"]):
+        spec = run["spec"]
+        result = run["result"]
+        parsed = run["parsed"]
+        usage = record_document_intelligence_usage(
+            db,
+            task=task,
+            config=config,
+            messages=spec["messages"],
+            result=result,
+            mode=DOCUMENT_INTELLIGENCE_BATCH_MODE,
+            context_tokens=sum(int(item.get("token_count_estimate") or 0) for item in spec["batch"]),
+            included_file_ids=[file.id],
+            included_chunk_ids=unique_texts(item.get("_chunk_id") for item in spec["batch"]),
+        )
+        batch_usage_ids.append(usage.id)
+        batch_results.append(parsed)
+
+    if batch_failure:
+        failed_spec, exc = batch_failure
+        if isinstance(exc, LLMProviderError):
+            code = exc.code
+            message = exc.message
+        else:
+            code = "document_intelligence_failed"
+            message = str(exc)
+        usage = record_failed_llm_call(
+            db,
+            task=task,
+            config=config,
+            messages=failed_spec["messages"],
+            code=code,
+            message=message,
+        )
+        card.token_usage_id = usage.id
+        card.model_config_id = config.id
+        return mark_failed(db, task=task, card=card, file=file, code=code, message=message)
 
     reduce_payload = build_document_intelligence_reduce_payload(
         file=file,
@@ -537,7 +756,7 @@ def run_batched_document_intelligence_task(
     )
     reduce_messages = build_document_intelligence_reduce_messages(reduce_payload)
     try:
-        reduce_result = llm_service.call_chat_completion(
+        reduce_result = call_document_intelligence_completion(
             config=config,
             messages=reduce_messages,
             settings=settings,
@@ -700,38 +919,25 @@ def build_document_intelligence_batch_messages(
         },
         "batch_chunks": prompt_batch_payloads(batch),
         "strict_output_instructions": (
-            "输出一个可解析对象，包含 batch_markdown 和 source_chunks。"
-            "source_chunks[].chunk_id 必须原样复制 batch_chunks 中的真实 chunk_id，不要编造。"
+            "请输出纯 Markdown 批次阅读记录，或输出包含 batch_markdown 字段的 JSON。"
+            "只保留后续生成文档理解卡有用的信息。"
         ),
         "output_contract": {
-            "batch_markdown": "本批次的中文 Markdown 阅读笔记，保留重要事实、指标、事件、对象、关键词和疑点。",
-            "source_chunks": [{"chunk_id": "<必须原样复制 batch_chunks 中的真实 chunk_id>", "reason": "该 chunk 支撑本批次阅读笔记"}],
+            "batch_markdown": "本批次的中文 Markdown 阅读记录，保留重要事实、指标、实体和判断依据。",
         },
-    }
-    payload["strict_output_instructions"] = (
-        "Output one parsable object. Only batch_markdown is required. "
-        "Write reading notes for this batch only."
-    )
-    payload["output_contract"] = {
-        "batch_markdown": "Chinese Markdown reading notes for this batch. Keep important facts, indicators, entities, and reasons.",
     }
     return [
         {
             "role": "system",
             "content": (
-                "你是 Recollo（拾卷）的文档理解卡分批阅读模型。你正在阅读单个文件的一部分原文。"
-                "不要回答用户问题，不要生成最终文档卡；只提取本批次对长期知识导航有价值的信息。"
-                "必须完整阅读 batch_chunks 中的内容，并只引用其中真实存在的 chunk_id/chunk_index。"
-                "请输出可解析 JSON。"
+                "你正在为后台文档理解卡生成分批阅读记录。请阅读提供的原文内容块，"
+                "输出纯 Markdown，或输出包含 batch_markdown 的可解析对象。"
+                "内容块已经按文档原始顺序排列，阅读和记录时必须保持该顺序。"
+                "不要回答任何用户问题，只保留后续导航和问答有用的事实。"
             ),
         },
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
-    messages[0]["content"] = (
-        "You generate batch reading notes for a background Document Intelligence Card. "
-        "Read the provided content blocks and return plain Markdown or one parsable object with batch_markdown."
-    )
-    return messages
 
 
 def parse_document_intelligence_batch_result(content: str, *, batch_index: int) -> dict[str, Any]:
@@ -741,18 +947,18 @@ def parse_document_intelligence_batch_result(content: str, *, batch_index: int) 
         payload = {"batch_summary": content.strip()}
     return {
         "batch_index": batch_index,
-        "batch_summary": coerce_text(payload.get("batch_markdown") or payload.get("batch_summary") or payload.get("summary")),
-        "keywords": ensure_list(payload.get("keywords")),
-        "entities": ensure_list(payload.get("entities")),
-        "concepts": ensure_list(payload.get("concepts")),
-        "facts": ensure_list(payload.get("facts")),
-        "metrics": ensure_list(payload.get("metrics")),
-        "events": ensure_list(payload.get("events")),
-        "time_information": payload.get("time_information") if isinstance(payload.get("time_information"), dict) else {},
+        "batch_summary": extract_batch_markdown(payload),
+        "keywords": ensure_list(first_payload_value(payload, "keywords", "关键词")),
+        "entities": ensure_list(first_payload_value(payload, "entities", "实体", "对象", "人物")),
+        "concepts": ensure_list(first_payload_value(payload, "concepts", "概念", "主题", "topics")),
+        "facts": ensure_list(first_payload_value(payload, "facts", "关键事实", "事实", "重点事实")),
+        "metrics": ensure_list(first_payload_value(payload, "metrics", "指标", "评分", "量化信息")),
+        "events": ensure_list(first_payload_value(payload, "events", "事件", "关键事件")),
+        "time_information": first_dict_value(payload, "time_information", "time_range", "时间信息", "时间范围"),
         "important_sections": ensure_list(payload.get("source_chunks") or payload.get("important_sections") or payload.get("high_value_sections")),
-        "relationships": ensure_list(payload.get("relationships") or payload.get("relationship_hints")),
-        "possible_questions": ensure_list(payload.get("possible_questions")),
-        "uncertainties": ensure_list(payload.get("uncertainties")),
+        "relationships": ensure_list(first_payload_value(payload, "relationships", "relationship_hints", "关联", "关系提示")),
+        "possible_questions": ensure_list(first_payload_value(payload, "possible_questions", "可回答问题", "后续问题", "后续问答价值")),
+        "uncertainties": ensure_list(first_payload_value(payload, "uncertainties", "limitations", "不确定性", "资料限制")),
     }
 
 
@@ -766,7 +972,7 @@ def build_document_intelligence_reduce_payload(
     batch_count: int,
     chunk_count: int,
 ) -> dict[str, Any]:
-    payload = {
+    return {
         "file": document_payload["file"],
         "document": {
             "id": document.id,
@@ -788,39 +994,23 @@ def build_document_intelligence_reduce_payload(
         "strict_output_instructions": DOCUMENT_CARD_OUTPUT_CONTRACT,
         "batch_results": batch_results,
         "output_contract": {
-            "card_markdown": "中文 Markdown 文档理解卡。内容包含摘要、关键词、关键事实与指标、后续问答价值、建议重点阅读位置。",
-            "source_chunks": [{"chunk_id": "<必须原样复制 batch_results 或原始 chunk 中的真实 chunk_id>", "reason": "该 chunk 支撑理解卡"}],
+            "card_markdown": "中文 Markdown 文档理解卡，保留摘要、关键事实、可追问问题和后续阅读指引。",
         },
     }
-    payload["strict_output_instructions"] = (
-        "Output one parsable object. Only card_markdown is required. "
-        "Write the combined reading notes only."
-    )
-    payload["output_contract"] = {
-        "card_markdown": "Chinese Markdown document intelligence card. Keep summaries, key facts, questions, and reading guidance.",
-    }
-    return payload
 
 
 def build_document_intelligence_reduce_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
-    messages = [
+    return [
         {
             "role": "system",
             "content": (
-                "你是 Recollo（拾卷）的文档理解卡合成模型。你会收到同一文件所有批次的阅读结果。"
-                "请把这些批次合成为一张长期可导航的 Document Intelligence Card。"
-                "这张卡用于后续 Ask 阶段判断应该精读哪些文件或 chunk，不是最终用户答案。"
-                "important_sections 必须引用真实 chunk_id 或 chunk_index，禁止编造来源编号。"
-                "请输出可解析 JSON。"
+                "你正在把同一文件的分批阅读记录合并为一张可复用的后台文档理解卡。"
+                "请输出纯 Markdown，或输出包含 card_markdown 的可解析对象。"
+                "这张卡片用于后续导航和问答选文，不是给用户当前问题的最终回答。"
             ),
         },
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
-    messages[0]["content"] = (
-        "You synthesize multiple batch reading notes into one background Document Intelligence Card. "
-        "Return plain Markdown or one parsable object with card_markdown."
-    )
-    return messages
 
 
 def record_document_intelligence_usage(
@@ -863,25 +1053,9 @@ def record_document_intelligence_usage(
 
 def build_document_intelligence_context(db: Session, *, file: File, document: FileDocument, settings: Settings) -> dict[str, Any]:
     chunks = db.scalars(select(Chunk).where(Chunk.file_document_id == document.id).order_by(Chunk.chunk_index.asc())).all()
-    max_tokens = settings.document_intelligence_max_tokens_per_file
-    max_chunks = settings.document_intelligence_max_candidate_chunks
-    candidate_chunks: list[Chunk] = []
+    candidate_chunks = list(chunks)
     filtered_chunks: list[dict[str, Any]] = []
-    used_tokens = 0
-    for chunk in chunks:
-        chunk_tokens = chunk.token_count_estimate or estimate_tokens(chunk.content)
-        if len(candidate_chunks) >= max_chunks or (candidate_chunks and used_tokens + chunk_tokens > max_tokens):
-            filtered_chunks.append(
-                {
-                    "chunk_id": chunk.id,
-                    "chunk_index": chunk.chunk_index,
-                    "reason": "document_intelligence_budget",
-                    "token_count_estimate": chunk_tokens,
-                }
-            )
-            continue
-        candidate_chunks.append(chunk)
-        used_tokens += chunk_tokens
+    used_tokens = sum(chunk.token_count_estimate or estimate_tokens(chunk.content) for chunk in candidate_chunks)
 
     folder_scope = get_folder_scope_block(db, file=file)
     content_blocks = [document_card_content_block(chunk=chunk) for chunk in candidate_chunks]
@@ -1026,11 +1200,129 @@ def normalize_document_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def extract_card_markdown(payload: dict[str, Any]) -> str:
-    for key in ("card_markdown", "card_text", "markdown", "document_card", "summary"):
-        value = coerce_text(payload.get(key)).strip()
+    for key in (
+        "card_markdown",
+        "card_text",
+        "markdown",
+        "document_card",
+        "document_intelligence_card",
+        "文档理解卡",
+        "理解卡",
+        "卡片正文",
+        "正文",
+    ):
+        value = render_markdown_value(payload.get(key)).strip()
+        if value:
+            return value
+    structured = render_structured_document_card(payload)
+    if structured:
+        return structured
+    for key in ("summary", "摘要", "概述", "总结", "主要内容", "内容"):
+        value = render_markdown_value(payload.get(key)).strip()
         if value:
             return value
     return ""
+
+
+def extract_batch_markdown(payload: dict[str, Any]) -> str:
+    for key in ("batch_markdown", "batch_summary", "summary", "阅读笔记", "批次阅读笔记", "摘要", "正文", "内容"):
+        value = render_markdown_value(payload.get(key)).strip()
+        if value:
+            return value
+    return render_structured_document_card(payload, title="Batch Reading Notes")
+
+
+def render_structured_document_card(payload: dict[str, Any], *, title: str = "Document Intelligence Card") -> str:
+    sections: list[tuple[str, Any]] = []
+    used_keys: set[str] = set()
+    section_specs = [
+        ("摘要", ("摘要", "summary", "overview", "document_summary", "主要内容", "内容摘要")),
+        ("主题与关键词", ("关键词", "keywords", "主题", "topics", "概念", "concepts")),
+        ("对象与实体", ("实体", "entities", "对象", "人物", "participants")),
+        ("关键事实与指标", ("关键事实", "事实", "重点事实", "facts", "指标", "metrics", "评分", "scores", "量化信息")),
+        ("时间信息", ("时间信息", "时间范围", "time_information", "time_range", "timeline")),
+        ("风险与限制", ("风险", "risks", "限制", "limitations", "资料限制", "不确定性", "uncertainties")),
+        ("后续问答价值", ("后续问答价值", "ask_value", "possible_questions", "可回答问题", "后续问题")),
+        ("建议重点阅读位置", ("建议重点阅读位置", "重点阅读", "reading_guide", "important_sections", "high_value_sections")),
+        ("关系提示", ("关系提示", "relationships", "relationship_hints", "关联")),
+    ]
+    for heading, keys in section_specs:
+        value, key = first_payload_value_with_key(payload, *keys)
+        rendered = render_markdown_value(value).strip()
+        if rendered:
+            sections.append((heading, rendered))
+            if key:
+                used_keys.add(key)
+
+    ignored_keys = {
+        "card_markdown",
+        "card_text",
+        "markdown",
+        "document_card",
+        "document_intelligence_card",
+        "文档理解卡",
+        "理解卡",
+        "卡片正文",
+        "正文",
+        "内容",
+        "source_chunks",
+        "attention_anchors",
+        "authority_hint",
+        "confidence",
+        "document_type",
+    }
+    for key, value in payload.items():
+        if key in used_keys or key in ignored_keys:
+            continue
+        rendered = render_markdown_value(value).strip()
+        if rendered:
+            sections.append((key, rendered))
+
+    if not sections:
+        return ""
+    lines = [f"# {title}"]
+    for heading, rendered in sections:
+        lines.extend(["", f"## {heading}", rendered])
+    return "\n".join(lines).strip()
+
+
+def render_markdown_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        lines: list[str] = []
+        for item in value:
+            rendered = render_markdown_value(item)
+            if rendered:
+                lines.append(f"- {rendered}")
+        return "\n".join(lines).strip()
+    if isinstance(value, dict):
+        lines = []
+        for key, item in value.items():
+            rendered = render_markdown_value(item)
+            if rendered:
+                lines.append(f"- {key}: {rendered}")
+        return "\n".join(lines).strip()
+    return coerce_text(value)
+
+
+def first_payload_value(payload: dict[str, Any], *keys: str) -> Any:
+    value, _ = first_payload_value_with_key(payload, *keys)
+    return value
+
+
+def first_payload_value_with_key(payload: dict[str, Any], *keys: str) -> tuple[Any, str]:
+    for key in keys:
+        if key in payload and payload.get(key) not in (None, "", [], {}):
+            return payload.get(key), key
+    return None, ""
+
+
+def first_dict_value(payload: dict[str, Any], *keys: str) -> dict[str, Any]:
+    value = first_payload_value(payload, *keys)
+    return value if isinstance(value, dict) else {}
 
 
 def first_list_value(payload: dict[str, Any], *keys: str) -> list[Any]:
@@ -1206,6 +1498,11 @@ def mark_skipped(db: Session, *, task: Task, card: DocumentIntelligenceCard, fil
     task.error_code = None
     task.error_message = None
     set_file_intelligence_status(file, "skipped")
+    refresh_folder_document_intelligence_cards_for_file(
+        db,
+        file=file,
+        user=db.get(User, task.user_id) if task.user_id else None,
+    )
     db.flush()
     return task
 
@@ -1219,6 +1516,11 @@ def mark_failed(db: Session, *, task: Task, card: DocumentIntelligenceCard, file
     task.error_code = code
     task.error_message = message
     set_file_intelligence_status(file, "failed", error=message)
+    refresh_folder_document_intelligence_cards_for_file(
+        db,
+        file=file,
+        user=db.get(User, task.user_id) if task.user_id else None,
+    )
     db.flush()
     return task
 
@@ -1241,6 +1543,11 @@ def get_folder_scope_block(db: Session, *, file: File) -> FolderScopeBlock | Non
 
 def get_folder_scope_block_id(db: Session, *, file: File) -> str | None:
     block = get_folder_scope_block(db, file=file)
+    return block.id if block else None
+
+
+def get_folder_scope_block_id_for_folder(db: Session, *, folder: FolderNode) -> str | None:
+    block = db.scalar(select(FolderScopeBlock).where(FolderScopeBlock.folder_node_id == folder.id))
     return block.id if block else None
 
 

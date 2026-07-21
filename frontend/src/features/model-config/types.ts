@@ -1,4 +1,5 @@
 export type ModelProvider = "openai_compatible" | "doubao" | "ollama";
+export type ModelApiProtocol = "chat_completions" | "responses";
 
 export type ModelConfig = {
   id: string;
@@ -6,8 +7,11 @@ export type ModelConfig = {
   name: string;
   base_url: string;
   model_name: string;
+  api_protocol: ModelApiProtocol;
   context_window_tokens: number | null;
+  max_input_tokens_per_request: number | null;
   max_output_tokens: number | null;
+  temperature: number | null;
   is_active: boolean;
   is_local: boolean;
   price_config: Record<string, unknown> | null;
@@ -31,8 +35,11 @@ export type ModelConfigPayload = {
   base_url: string;
   api_key?: string | null;
   model_name: string;
+  api_protocol?: ModelApiProtocol;
   context_window_tokens?: number | null;
+  max_input_tokens_per_request?: number | null;
   max_output_tokens?: number | null;
+  temperature?: number | null;
   price_config?: Record<string, unknown> | null;
   is_active?: boolean;
   is_local?: boolean;
@@ -55,6 +62,7 @@ export type ModelStatus = {
   last_test_at: string | null;
   config_id: string | null;
   context_window_tokens: number | null;
+  max_input_tokens_per_request: number | null;
   max_output_tokens: number | null;
 };
 

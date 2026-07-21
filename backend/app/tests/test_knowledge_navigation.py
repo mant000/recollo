@@ -16,6 +16,7 @@ from app.db import models  # noqa: F401
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import create_app
+from app.modules.document_intelligence.runtime import wait_for_document_intelligence_idle
 from app.modules.files.models import File
 from app.modules.knowledge_navigation.models import RetrievalTrace
 from app.modules.knowledge_navigation import service as navigation_service
@@ -98,6 +99,8 @@ def run_until_idle(db: Session, settings: Settings, *, limit: int = 10) -> None:
         task = run_next_task(db, settings=settings, worker_id="test-worker")
         db.commit()
         if task is None:
+            assert wait_for_document_intelligence_idle(timeout_seconds=10)
+            db.expire_all()
             return
     raise AssertionError("Worker did not become idle.")
 

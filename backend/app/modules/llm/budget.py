@@ -69,6 +69,21 @@ def get_model_max_output_tokens(config: Any | None, settings: Settings, *, conte
     return max(min(int(settings.max_output_tokens), window // 2), 1)
 
 
+def get_model_max_input_tokens(config: Any | None, settings: Settings, *, fallback: int | None = None) -> int | None:
+    configured = getattr(config, "max_input_tokens_per_request", None) if config else None
+    if configured:
+        return max(int(configured), 1024)
+    price_config = getattr(config, "price_config", None) if config else None
+    if isinstance(price_config, dict):
+        for key in ("max_input_tokens_per_request", "max_message_tokens", "max_input_tokens"):
+            value = price_config.get(key)
+            if value:
+                return max(int(value), 1024)
+    if fallback is None:
+        return None
+    return max(int(fallback), 1024)
+
+
 def build_prompt_budget(
     *,
     config: Any | None,

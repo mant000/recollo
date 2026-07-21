@@ -53,7 +53,14 @@ def rebuild_workspace_intelligence(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     task_bind = db.get_bind()
     for task in tasks:
-        background_tasks.add_task(run_task_by_id, task.id, settings=settings, worker_id="api-document-intelligence-bulk", bind=task_bind)
+        background_tasks.add_task(
+            run_task_by_id,
+            task.id,
+            settings=settings,
+            worker_id="api-document-intelligence-bulk",
+            bind=task_bind,
+            handoff_document_intelligence=True,
+        )
     return BulkRebuildIntelligenceResponse(tasks=[TaskSummary.model_validate(task) for task in tasks], total=len(tasks))
 
 
@@ -93,5 +100,12 @@ def rebuild_file_intelligence(
     except DocumentIntelligenceError as exc:
         db.rollback()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    background_tasks.add_task(run_task_by_id, task.id, settings=settings, worker_id="api-document-intelligence", bind=db.get_bind())
+    background_tasks.add_task(
+        run_task_by_id,
+        task.id,
+        settings=settings,
+        worker_id="api-document-intelligence",
+        bind=db.get_bind(),
+        handoff_document_intelligence=True,
+    )
     return RebuildIntelligenceResponse(task=TaskSummary.model_validate(task))

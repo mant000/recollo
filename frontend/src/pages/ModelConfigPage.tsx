@@ -1,9 +1,14 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 
 import { createModelConfig, deleteModelConfig, getModelConfigs, getModelStatus, getTokenUsage, testModelConfig, updateModelConfig } from "../features/model-config/api";
-import type { ModelConfig, ModelConfigPayload, ModelProvider, ModelStatus, TokenUsage } from "../features/model-config/types";
+import type { ModelApiProtocol, ModelConfig, ModelConfigPayload, ModelProvider, ModelStatus, TokenUsage } from "../features/model-config/types";
 
 const providerOptions: ModelProvider[] = ["openai_compatible", "doubao", "ollama"];
+const apiProtocolOptions: ModelApiProtocol[] = ["chat_completions", "responses"];
+
+function defaultApiProtocol(provider: ModelProvider): ModelApiProtocol {
+  return provider === "doubao" ? "responses" : "chat_completions";
+}
 
 function defaultBaseUrl(provider: ModelProvider) {
   return provider === "ollama" ? "http://localhost:11434" : "https://api.openai.com/v1";
@@ -26,8 +31,11 @@ export function ModelConfigPage() {
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState(defaultBaseUrl("openai_compatible"));
   const [modelName, setModelName] = useState("");
+  const [apiProtocol, setApiProtocol] = useState<ModelApiProtocol>(defaultApiProtocol("openai_compatible"));
   const [contextWindowTokens, setContextWindowTokens] = useState("128000");
+  const [maxInputTokensPerRequest, setMaxInputTokensPerRequest] = useState("");
   const [maxOutputTokens, setMaxOutputTokens] = useState("4000");
+  const [temperature, setTemperature] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [isActive, setIsActive] = useState(true);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -63,8 +71,11 @@ export function ModelConfigPage() {
     setName(config.name);
     setBaseUrl(config.base_url);
     setModelName(config.model_name);
+    setApiProtocol(config.api_protocol ?? "chat_completions");
     setContextWindowTokens(String(config.context_window_tokens ?? 128000));
+    setMaxInputTokensPerRequest(config.max_input_tokens_per_request === null || config.max_input_tokens_per_request === undefined ? "" : String(config.max_input_tokens_per_request));
     setMaxOutputTokens(String(config.max_output_tokens ?? 4000));
+    setTemperature(config.temperature === null || config.temperature === undefined ? "" : String(config.temperature));
     setApiKey("");
     setIsActive(config.is_active);
   }
@@ -75,8 +86,11 @@ export function ModelConfigPage() {
     setName("");
     setBaseUrl(defaultProviderBaseUrl(nextProvider));
     setModelName("");
+    setApiProtocol(defaultApiProtocol(nextProvider));
     setContextWindowTokens("128000");
+    setMaxInputTokensPerRequest("");
     setMaxOutputTokens("4000");
+    setTemperature("");
     setApiKey("");
     setIsActive(true);
   }
@@ -90,8 +104,11 @@ export function ModelConfigPage() {
       name: name.trim() || modelName.trim(),
       base_url: baseUrl.trim(),
       model_name: modelName.trim(),
+      api_protocol: apiProtocol,
       context_window_tokens: parsePositiveInt(contextWindowTokens),
+      max_input_tokens_per_request: parsePositiveInt(maxInputTokensPerRequest),
       max_output_tokens: parsePositiveInt(maxOutputTokens),
+      temperature: parseOptionalFloat(temperature),
       api_key: apiKey || undefined,
       is_active: isActive,
       is_local: provider === "ollama",
@@ -125,6 +142,7 @@ export function ModelConfigPage() {
     setProvider(nextProvider);
     if (!selectedId) {
       setBaseUrl(defaultProviderBaseUrl(nextProvider));
+      setApiProtocol(defaultApiProtocol(nextProvider));
     }
   }
 
@@ -186,7 +204,8 @@ export function ModelConfigPage() {
                     <span className={statusClass(config.last_test_status)}>{config.last_test_status}</span>
                   </div>
                   <p className="mt-1 truncate text-xs text-zinc-500">
-                    {config.provider} / {config.model_name} / {(config.context_window_tokens ?? 128000).toLocaleString()} ctx
+                    {config.provider} / {config.api_protocol ?? "chat_completions"} / {config.model_name} / {(config.context_window_tokens ?? 128000).toLocaleString()} ctx
+                    {config.temperature === null || config.temperature === undefined ? "" : ` / temp ${config.temperature}`}
                   </p>
                 </button>
                 <div className="flex gap-2">
@@ -223,8 +242,24 @@ export function ModelConfigPage() {
             <Field label="Name" value={name} onChange={setName} />
             <Field label="Base URL" value={baseUrl} onChange={setBaseUrl} />
             <Field label="Model" value={modelName} onChange={setModelName} />
+            <label className="block text-xs text-zinc-400">
+              API protocol
+              <select
+                className="mt-1 w-full border border-[#3a3a3a] bg-[#101010] px-3 py-2 text-sm text-zinc-100"
+                value={apiProtocol}
+                onChange={(event) => setApiProtocol(event.target.value as ModelApiProtocol)}
+              >
+                {apiProtocolOptions.map((option) => (
+                  <option disabled={option === "responses" && provider !== "doubao"} key={option} value={option}>
+                    {option}
+                  </option>
+                ))}
+              </select>
+            </label>
             <Field label="Context window tokens" type="number" value={contextWindowTokens} onChange={setContextWindowTokens} />
+            <Field label="Max input tokens per request (optional)" placeholder="留空使用后端批次预算" type="number" value={maxInputTokensPerRequest} onChange={setMaxInputTokensPerRequest} />
             <Field label="Max output tokens" type="number" value={maxOutputTokens} onChange={setMaxOutputTokens} />
+            <Field label="Temperature (optional)" placeholder="留空使用模型默认值" type="number" value={temperature} onChange={setTemperature} />
             <Field label={selected?.has_api_key ? "API key (stored)" : "API key"} type="password" value={apiKey} onChange={setApiKey} />
             <label className="flex items-center gap-2 text-sm text-zinc-300">
               <input checked={isActive} type="checkbox" onChange={(event) => setIsActive(event.target.checked)} />
@@ -284,11 +319,32 @@ function parsePositiveInt(value: string) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-function Field({ label, value, type = "text", onChange }: { label: string; value: string; type?: string; onChange: (value: string) => void }) {
+function parseOptionalFloat(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const parsed = Number.parseFloat(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function Field({
+  label,
+  value,
+  type = "text",
+  placeholder,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  type?: string;
+  placeholder?: string;
+  onChange: (value: string) => void;
+}) {
   return (
     <label className="block text-xs text-zinc-400">
       {label}
-      <input className="mt-1 w-full border border-[#3a3a3a] bg-[#101010] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-emerald-500/70" type={type} value={value} onChange={(event) => onChange(event.target.value)} />
+      <input className="mt-1 w-full border border-[#3a3a3a] bg-[#101010] px-3 py-2 text-sm text-zinc-100 outline-none focus:border-emerald-500/70" placeholder={placeholder} type={type} value={value} onChange={(event) => onChange(event.target.value)} />
     </label>
   );
 }

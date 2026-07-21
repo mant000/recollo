@@ -6,6 +6,7 @@ from pydantic import Field
 
 
 SUPPORTED_PROVIDERS = {"openai_compatible", "doubao", "ollama"}
+SUPPORTED_API_PROTOCOLS = {"chat_completions", "responses"}
 
 
 class ModelConfigCreate(BaseModel):
@@ -14,8 +15,11 @@ class ModelConfigCreate(BaseModel):
     base_url: str
     api_key: str | None = None
     model_name: str
+    api_protocol: str = "chat_completions"
     context_window_tokens: int | None = Field(default=None, ge=1024)
+    max_input_tokens_per_request: int | None = Field(default=None, ge=1024)
     max_output_tokens: int | None = Field(default=None, ge=1)
+    temperature: float | None = Field(default=None, ge=0, le=2)
     price_config: dict | None = None
     is_active: bool = False
     is_local: bool | None = None
@@ -26,8 +30,11 @@ class ModelConfigUpdate(BaseModel):
     base_url: str | None = None
     api_key: str | None = None
     model_name: str | None = None
+    api_protocol: str | None = None
     context_window_tokens: int | None = Field(default=None, ge=1024)
+    max_input_tokens_per_request: int | None = Field(default=None, ge=1024)
     max_output_tokens: int | None = Field(default=None, ge=1)
+    temperature: float | None = Field(default=None, ge=0, le=2)
     price_config: dict | None = None
     is_active: bool | None = None
     is_local: bool | None = None
@@ -41,8 +48,11 @@ class ModelConfigSummary(BaseModel):
     name: str
     base_url: str
     model_name: str
+    api_protocol: str
     context_window_tokens: int | None
+    max_input_tokens_per_request: int | None
     max_output_tokens: int | None
+    temperature: float | None
     is_active: bool
     is_local: bool
     price_config: dict | None
@@ -86,6 +96,7 @@ class ModelStatusResponse(BaseModel):
     last_test_at: datetime | None = None
     config_id: str | None = None
     context_window_tokens: int | None = None
+    max_input_tokens_per_request: int | None = None
     max_output_tokens: int | None = None
 
 

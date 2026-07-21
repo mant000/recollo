@@ -2,6 +2,7 @@ from app.modules.audit.models import AuditLog
 from app.modules.auth.models import UserSession
 from app.modules.context_assembly.models import ContextAssembly
 from app.modules.document_intelligence.models import DocumentIntelligenceCard
+from app.modules.document_intelligence.models import FolderDocumentIntelligenceCard
 from app.modules.files.models import DataSource
 from app.modules.files.models import File
 from app.modules.folder_scope.models import FolderNode
@@ -22,6 +23,7 @@ __all__ = [
     "ContextAssembly",
     "DataSource",
     "DocumentIntelligenceCard",
+    "FolderDocumentIntelligenceCard",
     "File",
     "FileDocument",
     "FolderNode",

@@ -12,11 +12,14 @@ from app.modules.llm.adapters import LLMProviderError
 from app.modules.llm.adapters import get_adapter
 from app.modules.llm.budget import build_prompt_budget
 from app.modules.llm.budget import estimate_message_tokens
+from app.modules.llm.budget import get_model_max_input_tokens
+from app.modules.llm.budget import get_model_max_output_tokens
 from app.modules.llm.models import ModelConfig
 from app.modules.llm.schemas import ModelConfigCreate
 from app.modules.llm.schemas import ModelConfigSummary
 from app.modules.llm.schemas import ModelConfigUpdate
 from app.modules.llm.schemas import SUPPORTED_PROVIDERS
+from app.modules.llm.schemas import SUPPORTED_API_PROTOCOLS
 from app.modules.llm.security import protect_secret
 from app.modules.llm.security import reveal_secret
 from app.modules.parsing.chunking import estimate_tokens
@@ -44,8 +47,11 @@ def serialize_model_config(config: ModelConfig) -> ModelConfigSummary:
         name=config.name,
         base_url=config.base_url,
         model_name=config.model_name,
+        api_protocol=config.api_protocol,
         context_window_tokens=config.context_window_tokens,
+        max_input_tokens_per_request=config.max_input_tokens_per_request,
         max_output_tokens=config.max_output_tokens,
+        temperature=config.temperature,
         is_active=config.is_active,
         is_local=config.is_local,
         price_config=config.price_config,
@@ -72,6 +78,13 @@ def validate_provider(provider: str) -> None:
         raise ModelConfigError(f"Unsupported provider: {provider}")
 
 
+def validate_api_protocol(provider: str, api_protocol: str) -> None:
+    if api_protocol not in SUPPORTED_API_PROTOCOLS:
+        raise ModelConfigError(f"Unsupported API protocol: {api_protocol}")
+    if api_protocol == "responses" and provider != "doubao":
+        raise ModelConfigError("Responses API is currently supported only for the doubao provider.")
+
+
 def infer_is_local(provider: str, value: bool | None) -> bool:
     if value is not None:
         return value
@@ -96,6 +109,7 @@ def create_model_config(
     settings: Settings,
 ) -> ModelConfig:
     validate_provider(payload.provider)
+    validate_api_protocol(payload.provider, payload.api_protocol)
     if payload.is_active:
         deactivate_model_configs(db)
     config = ModelConfig(
@@ -104,8 +118,11 @@ def create_model_config(
         base_url=(payload.base_url or default_base_url(payload.provider)).strip().rstrip("/"),
         api_key_encrypted=protect_secret(payload.api_key, secret=settings.session_secret),
         model_name=payload.model_name.strip(),
+        api_protocol=payload.api_protocol,
         context_window_tokens=payload.context_window_tokens,
+        max_input_tokens_per_request=payload.max_input_tokens_per_request,
         max_output_tokens=payload.max_output_tokens,
+        temperature=payload.temperature,
         is_active=payload.is_active,
         is_local=infer_is_local(payload.provider, payload.is_local),
         price_config=payload.price_config,
@@ -136,10 +153,17 @@ def update_model_config(
         config.api_key_encrypted = protect_secret(payload.api_key or None, secret=settings.session_secret)
     if payload.model_name is not None:
         config.model_name = payload.model_name.strip()
+    if payload.api_protocol is not None:
+        validate_api_protocol(config.provider, payload.api_protocol)
+        config.api_protocol = payload.api_protocol
     if payload.context_window_tokens is not None:
         config.context_window_tokens = payload.context_window_tokens
+    if "max_input_tokens_per_request" in payload.model_fields_set:
+        config.max_input_tokens_per_request = payload.max_input_tokens_per_request
     if payload.max_output_tokens is not None:
         config.max_output_tokens = payload.max_output_tokens
+    if "temperature" in payload.model_fields_set:
+        config.temperature = payload.temperature
     if payload.price_config is not None:
         config.price_config = payload.price_config
     if payload.is_active is not None:
@@ -186,30 +210,117 @@ def call_chat_completion(
     config: ModelConfig,
     messages: list[dict[str, str]],
     settings: Settings,
-    max_tokens: int = 64,
+    max_tokens: int | None = 64,
     timeout_seconds: float | None = None,
 ) -> LLMCallResult:
-    budget = build_prompt_budget(config=config, settings=settings, requested_output_tokens=max_tokens)
+    effective_max_tokens = max_tokens if max_tokens is not None else get_model_max_output_tokens(config, settings)
+    budget = build_prompt_budget(config=config, settings=settings, requested_output_tokens=effective_max_tokens)
     estimated_prompt_tokens = estimate_message_tokens(messages)
-    if estimated_prompt_tokens + max_tokens > budget.model_context_window:
+    max_input_tokens = get_model_max_input_tokens(config, settings)
+    if max_input_tokens is not None and estimated_prompt_tokens > max_input_tokens:
+        raise LLMProviderError(
+            "prompt_exceeds_single_request_input",
+            f"Estimated input exceeds configured single-request input limit ({estimated_prompt_tokens}>{max_input_tokens}).",
+        )
+    if estimated_prompt_tokens + effective_max_tokens > budget.model_context_window:
         raise LLMProviderError(
             "prompt_exceeds_context_window",
             (
                 "Estimated prompt exceeds configured model context window "
-                f"({estimated_prompt_tokens}+{max_tokens}>{budget.model_context_window})."
+                f"({estimated_prompt_tokens}+{effective_max_tokens}>{budget.model_context_window})."
             ),
         )
     timeout = timeout_seconds or float((config.price_config or {}).get("timeout_seconds") or settings.llm_default_timeout_seconds)
     adapter = get_adapter(config.provider)
     api_key = reveal_secret(config.api_key_encrypted, secret=settings.session_secret)
+    if config.api_protocol == "responses":
+        return adapter.respond(
+            base_url=config.base_url,
+            api_key=api_key,
+            model=config.model_name,
+            input_items=messages_to_response_input(messages),
+            max_tokens=max_tokens,
+            temperature=config.temperature,
+            timeout_seconds=timeout,
+        )
     return adapter.chat(
         base_url=config.base_url,
         api_key=api_key,
         model=config.model_name,
         messages=messages,
-        max_tokens=max_tokens,
+        max_tokens=effective_max_tokens,
+        temperature=config.temperature,
         timeout_seconds=timeout,
     )
+
+
+def call_response(
+    *,
+    config: ModelConfig,
+    input_items: list[dict],
+    settings: Settings,
+    previous_response_id: str | None = None,
+    max_tokens: int | None = 64,
+    timeout_seconds: float | None = None,
+) -> LLMCallResult:
+    validate_api_protocol(config.provider, config.api_protocol)
+    if config.api_protocol != "responses":
+        raise LLMProviderError("unsupported_api_protocol", "Active model is not configured for Responses API.")
+    effective_max_tokens = max_tokens if max_tokens is not None else get_model_max_output_tokens(config, settings)
+    budget = build_prompt_budget(config=config, settings=settings, requested_output_tokens=effective_max_tokens)
+    estimated_prompt_tokens = estimate_response_input_tokens(input_items)
+    max_input_tokens = get_model_max_input_tokens(config, settings)
+    if max_input_tokens is not None and estimated_prompt_tokens > max_input_tokens:
+        raise LLMProviderError(
+            "prompt_exceeds_single_request_input",
+            f"Estimated input exceeds configured single-request input limit ({estimated_prompt_tokens}>{max_input_tokens}).",
+        )
+    if estimated_prompt_tokens + effective_max_tokens > budget.model_context_window:
+        raise LLMProviderError(
+            "prompt_exceeds_context_window",
+            (
+                "Estimated Responses API input exceeds configured model context window "
+                f"({estimated_prompt_tokens}+{effective_max_tokens}>{budget.model_context_window})."
+            ),
+        )
+    timeout = timeout_seconds or float((config.price_config or {}).get("timeout_seconds") or settings.llm_default_timeout_seconds)
+    adapter = get_adapter(config.provider)
+    api_key = reveal_secret(config.api_key_encrypted, secret=settings.session_secret)
+    return adapter.respond(
+        base_url=config.base_url,
+        api_key=api_key,
+        model=config.model_name,
+        input_items=input_items,
+        previous_response_id=previous_response_id,
+        max_tokens=max_tokens,
+        temperature=config.temperature,
+        timeout_seconds=timeout,
+    )
+
+
+def messages_to_response_input(messages: list[dict[str, str]]) -> list[dict]:
+    return [
+        {
+            "role": message.get("role") or "user",
+            "content": [{"type": "input_text", "text": str(message.get("content") or "")}],
+        }
+        for message in messages
+    ]
+
+
+def estimate_response_input_tokens(input_items: list[dict]) -> int:
+    total = 0
+    for item in input_items:
+        content = item.get("content")
+        if isinstance(content, str):
+            total += estimate_tokens(content)
+            continue
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict):
+                total += estimate_tokens(str(part.get("text") or ""))
+    return total
 
 
 def run_model_connection_test(

@@ -4,6 +4,7 @@ from uuid import uuid4
 from sqlalchemy import Boolean
 from sqlalchemy import DateTime
 from sqlalchemy import ForeignKey
+from sqlalchemy import Float
 from sqlalchemy import Index
 from sqlalchemy import Integer
 from sqlalchemy import JSON
@@ -35,8 +36,11 @@ class ModelConfig(Base):
     base_url: Mapped[str] = mapped_column(Text, nullable=False)
     api_key_encrypted: Mapped[str | None] = mapped_column(Text)
     model_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    api_protocol: Mapped[str] = mapped_column(String(30), nullable=False, default="chat_completions")
     context_window_tokens: Mapped[int | None] = mapped_column(Integer)
+    max_input_tokens_per_request: Mapped[int | None] = mapped_column(Integer)
     max_output_tokens: Mapped[int | None] = mapped_column(Integer)
+    temperature: Mapped[float | None] = mapped_column(Float)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_local: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     price_config: Mapped[dict | None] = mapped_column(JSON)

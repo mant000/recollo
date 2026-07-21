@@ -17,6 +17,7 @@ from app.db.session import get_db
 from app.main import create_app
 from app.modules.llm.adapters import LLMCallResult
 from app.modules.llm.adapters import LLMProviderError
+from app.modules.llm import adapters as llm_adapters
 from app.modules.ask import router as ask_router
 from app.modules.llm import service as llm_service
 from app.modules.tasks.models import Task
@@ -121,6 +122,187 @@ def test_call_chat_completion_uses_settings_default_timeout(
     assert captured["timeout_seconds"] == settings.llm_default_timeout_seconds
 
 
+def test_call_chat_completion_omits_temperature_when_not_configured(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, dict] = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            self.timeout = kwargs.get("timeout")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            captured["payload"] = json or {}
+            return FakeResponse(captured["payload"])
+
+    monkeypatch.setattr(llm_adapters.httpx, "Client", FakeClient)
+    config = ModelConfig(
+        provider="openai_compatible",
+        name="Temp Optional",
+        base_url="https://example.test/v1",
+        model_name="temp-model",
+        is_active=True,
+        is_local=False,
+        price_config=None,
+        temperature=None,
+    )
+
+    result = llm_service.call_chat_completion(
+        config=config,
+        messages=[{"role": "user", "content": "hello"}],
+        settings=settings,
+        max_tokens=8,
+    )
+
+    assert result.content == "ok"
+    assert "temperature" not in captured["payload"]
+
+
+def test_call_chat_completion_sends_temperature_when_configured(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, dict] = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def json(self) -> dict:
+            return {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            self.timeout = kwargs.get("timeout")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            captured["payload"] = json or {}
+            return FakeResponse(captured["payload"])
+
+    monkeypatch.setattr(llm_adapters.httpx, "Client", FakeClient)
+    config = ModelConfig(
+        provider="openai_compatible",
+        name="Temp Configured",
+        base_url="https://example.test/v1",
+        model_name="temp-model",
+        is_active=True,
+        is_local=False,
+        price_config=None,
+        temperature=1,
+    )
+
+    result = llm_service.call_chat_completion(
+        config=config,
+        messages=[{"role": "user", "content": "hello"}],
+        settings=settings,
+        max_tokens=8,
+    )
+
+    assert result.content == "ok"
+    assert captured["payload"]["temperature"] == 1
+
+
+def test_call_chat_completion_uses_doubao_responses_protocol(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self) -> dict:
+            return {
+                "id": "resp-test-1",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "RESPONSE_OK"}],
+                    }
+                ],
+                "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+            }
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["payload"] = json
+            return FakeResponse()
+
+    monkeypatch.setattr(llm_adapters.httpx, "Client", FakeClient)
+    config = ModelConfig(
+        provider="doubao",
+        name="Doubao Responses",
+        base_url="https://ark.cn-beijing.volces.com/api/v3",
+        model_name="doubao-seed-test",
+        api_protocol="responses",
+        is_active=True,
+        is_local=False,
+        price_config=None,
+        temperature=None,
+    )
+
+    result = llm_service.call_chat_completion(
+        config=config,
+        messages=[
+            {"role": "system", "content": "只回复 RESPONSE_OK。"},
+            {"role": "user", "content": "开始。"},
+        ],
+        settings=settings,
+        max_tokens=None,
+    )
+
+    assert captured["url"] == "https://ark.cn-beijing.volces.com/api/v3/responses"
+    assert captured["payload"]["store"] is True
+    assert "max_output_tokens" not in captured["payload"]
+    assert captured["payload"]["input"][0]["role"] == "system"
+    assert captured["payload"]["input"][1]["content"][0]["type"] == "input_text"
+    assert result.content == "RESPONSE_OK"
+    assert result.response_id == "resp-test-1"
+    assert result.response_status == "completed"
+
+
 def test_model_connection_success_records_token_usage(
     client: TestClient,
     db_session: Session,
@@ -151,6 +333,7 @@ def test_model_connection_success_records_token_usage(
             "model_name": "test-model",
             "context_window_tokens": 128000,
             "max_output_tokens": 4096,
+            "temperature": 1,
             "is_active": True,
             "price_config": {"input_per_1k": "0.001", "output_per_1k": "0.002"},
         },
@@ -160,6 +343,7 @@ def test_model_connection_success_records_token_usage(
     assert config["has_api_key"] is True
     assert config["context_window_tokens"] == 128000
     assert config["max_output_tokens"] == 4096
+    assert config["temperature"] == 1
     assert "secret-key" not in str(config)
 
     tested = client.post(f"/api/v1/model-config/{config['id']}/test")
@@ -184,6 +368,35 @@ def test_model_connection_success_records_token_usage(
     usage_response = client.get("/api/v1/token-usage")
     assert usage_response.status_code == 200
     assert usage_response.json()["summary"]["total_tokens"] == 9
+
+
+def test_model_config_temperature_can_be_cleared(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_admin(client)
+
+    created = client.post(
+        "/api/v1/model-config",
+        json={
+            "provider": "openai_compatible",
+            "name": "Temp Clear",
+            "base_url": "https://example.test/v1",
+            "model_name": "temp-clear-model",
+            "temperature": 0.7,
+            "is_active": True,
+        },
+    )
+    assert created.status_code == 200
+    config = created.json()["config"]
+    assert config["temperature"] == 0.7
+
+    updated = client.patch(
+        f"/api/v1/model-config/{config['id']}",
+        json={"temperature": None},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["config"]["temperature"] is None
 
 
 def test_failed_model_task_can_be_retried_by_worker(

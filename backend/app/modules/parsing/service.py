@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy import delete
 from sqlalchemy import func
@@ -100,6 +102,8 @@ def persist_parser_result(db: Session, *, file: File, result: ParserResult, sett
     db.flush()
 
     total_tokens = 0
+    chunk_batch_size = max(int(settings.parse_chunk_insert_batch_size or 1), 1)
+    pending_chunks: list[Chunk] = []
     for index, parser_chunk in enumerate(result.chunks):
         normalized = normalize_text(parser_chunk.content)
         location_text = location_search_text(parser_chunk)
@@ -112,33 +116,42 @@ def persist_parser_result(db: Session, *, file: File, result: ParserResult, sett
         )
         token_count = estimate_tokens(parser_chunk.content)
         total_tokens += token_count
-        chunk = Chunk(
-            file_id=file.id,
-            file_document_id=document.id,
-            chunk_index=index,
-            chunk_type=parser_chunk.chunk_type,
-            title_path=parser_chunk.title_path,
-            content=parser_chunk.content,
-            normalized_content=normalized,
-            search_text=search_text,
-            page_start=parser_chunk.page_start,
-            page_end=parser_chunk.page_end,
-            line_start=parser_chunk.line_start,
-            line_end=parser_chunk.line_end,
-            sheet_name=parser_chunk.sheet_name,
-            row_start=parser_chunk.row_start,
-            row_end=parser_chunk.row_end,
-            column_start=parser_chunk.column_start,
-            column_end=parser_chunk.column_end,
-            slide_no=parser_chunk.slide_no,
-            char_start=parser_chunk.char_start,
-            char_end=parser_chunk.char_end,
-            token_count_estimate=token_count,
-            quality=parser_chunk.quality,
-            metadata_=parser_chunk.metadata,
-            ui_anchor=chunk_ui_anchor(file=file, chunk_index=index, parser_chunk=parser_chunk),
+        pending_chunks.append(
+            Chunk(
+                file_id=file.id,
+                file_document_id=document.id,
+                chunk_index=index,
+                chunk_type=parser_chunk.chunk_type,
+                title_path=parser_chunk.title_path,
+                content=parser_chunk.content,
+                normalized_content=normalized,
+                search_text=search_text,
+                page_start=parser_chunk.page_start,
+                page_end=parser_chunk.page_end,
+                line_start=parser_chunk.line_start,
+                line_end=parser_chunk.line_end,
+                sheet_name=parser_chunk.sheet_name,
+                row_start=parser_chunk.row_start,
+                row_end=parser_chunk.row_end,
+                column_start=parser_chunk.column_start,
+                column_end=parser_chunk.column_end,
+                slide_no=parser_chunk.slide_no,
+                char_start=parser_chunk.char_start,
+                char_end=parser_chunk.char_end,
+                token_count_estimate=token_count,
+                quality=parser_chunk.quality,
+                metadata_=parser_chunk.metadata,
+                ui_anchor=chunk_ui_anchor(file=file, chunk_index=index, parser_chunk=parser_chunk),
+            )
         )
-        db.add(chunk)
+        if len(pending_chunks) >= chunk_batch_size:
+            db.add_all(pending_chunks)
+            db.flush()
+            pending_chunks.clear()
+
+    if pending_chunks:
+        db.add_all(pending_chunks)
+        db.flush()
 
     document.chunk_count = len(result.chunks)
     document.token_count_estimate = total_tokens or estimate_tokens(result.full_text)
@@ -168,7 +181,19 @@ def write_extracted_text(file: File, full_text: str, *, settings: Settings) -> s
     relative = f"extracted/{file.id}/{file.version_no}/document.txt"
     target = get_extracted_dir(settings) / file.id / str(file.version_no) / "document.txt"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(full_text, encoding="utf-8")
+    temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(full_text, encoding="utf-8")
+        for attempt in range(3):
+            try:
+                temporary.replace(target)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        temporary.unlink(missing_ok=True)
     return relative
 
 

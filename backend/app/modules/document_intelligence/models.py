@@ -59,3 +59,33 @@ class DocumentIntelligenceCard(Base):
         onupdate=func.now(),
         nullable=False,
     )
+
+
+class FolderDocumentIntelligenceCard(Base):
+    __tablename__ = "folder_document_intelligence_cards"
+    __table_args__ = (
+        Index("ix_folder_document_intelligence_cards_folder_node_id", "folder_node_id", unique=True),
+        Index("ix_folder_document_intelligence_cards_folder_scope_block_id", "folder_scope_block_id"),
+        Index("ix_folder_document_intelligence_cards_status", "status"),
+        Index("ix_folder_document_intelligence_cards_version_hash", "version_hash"),
+        Index("ix_folder_document_intelligence_cards_created_at", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    folder_node_id: Mapped[str] = mapped_column(ForeignKey("folder_nodes.id", ondelete="CASCADE"), nullable=False)
+    folder_scope_block_id: Mapped[str | None] = mapped_column(ForeignKey("folder_scope_blocks.id", ondelete="SET NULL"))
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
+    card_markdown: Mapped[str | None] = mapped_column(Text)
+    manifest: Mapped[dict | list | None] = mapped_column(JSON)
+    file_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    source_file_ids: Mapped[list[str] | None] = mapped_column(JSON)
+    source_card_ids: Mapped[list[str] | None] = mapped_column(JSON)
+    version_hash: Mapped[str | None] = mapped_column(String(128))
+    error_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )

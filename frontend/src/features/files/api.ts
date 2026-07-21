@@ -1,4 +1,4 @@
-import { apiRequest, getApiBaseUrl, ApiError } from "../../api/client";
+import { apiRequest, getApiBaseUrl, ApiError, formatApiErrorMessage } from "../../api/client";
 import type {
   ChunkListResult,
   EvidenceChunk,
@@ -97,7 +97,7 @@ export async function downloadFile(file: HostedFile) {
     let message = "Download failed";
     try {
       const data = await response.json();
-      message = data?.detail ?? data?.error?.message ?? message;
+      message = formatApiErrorMessage(data, message);
     } catch {
       // Keep the generic message if the response is not JSON.
     }

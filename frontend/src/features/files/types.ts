@@ -1,3 +1,6 @@
+export const SUPPORTED_UPLOAD_ACCEPT =
+  ".pdf,.pptx,.docx,.xlsx,.csv,.tsv,.txt,.md,.markdown,.json,.yaml,.yml,.py,.js,.ts,.tsx,.jsx,.java,.go,.rs,.c,.h,.cpp,.hpp,.cs,.php,.rb,.swift,.kt,.kts,.sql,.sh,.ps1,.bat,.cmd,.html,.css,.scss,.xml,.toml,.ini";
+
 export type FileUserSummary = {
   id: string;
   email: string;

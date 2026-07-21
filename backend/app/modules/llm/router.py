@@ -147,5 +147,6 @@ def get_model_status(
         last_test_at=config.last_test_at,
         config_id=config.id,
         context_window_tokens=config.context_window_tokens,
+        max_input_tokens_per_request=config.max_input_tokens_per_request,
         max_output_tokens=config.max_output_tokens,
     )

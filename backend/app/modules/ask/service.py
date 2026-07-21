@@ -14,24 +14,18 @@ from app.core.config import Settings
 from app.modules.context_assembly.models import ContextAssembly
 from app.modules.context_assembly.schemas import ContextAssemblyResponse
 from app.modules.document_intelligence.models import DocumentIntelligenceCard
+from app.modules.document_intelligence.models import FolderDocumentIntelligenceCard
 from app.modules.files.models import File
 from app.modules.files.service import get_file_for_user
 from app.modules.folder_scope.models import FolderNode
 from app.modules.folder_scope.service import user_can_access_folder
-from app.modules.global_reading.service import GlobalReadingResult
-from app.modules.global_reading.service import merge_reading_sources_into_context
-from app.modules.global_reading.service import run_global_reading
-from app.modules.global_reading.service import should_use_global_reading
-from app.modules.intent_router.schemas import IntentRoute
 from app.modules.intent_router.service import route_intent
-from app.modules.context_assembly.service import rebuild_llm_context_for_budget
 from app.modules.knowledge_navigation.models import RetrievalTrace
 from app.modules.knowledge_navigation.service import chunk_marker
 from app.modules.knowledge_navigation.service import file_marker
 from app.modules.knowledge_navigation.service import list_visible_files
 from app.modules.knowledge_navigation.service import normalize_text
 from app.modules.knowledge_navigation.service import parse_model_json
-from app.modules.knowledge_navigation.service import query_terms
 from app.modules.knowledge_navigation.service import source_ref_for_chunk
 from app.modules.knowledge_navigation.service import source_ref_for_file
 from app.modules.context_assembly.service import document_summary
@@ -39,18 +33,24 @@ from app.modules.context_assembly.service import aggregate_filter_reasons
 from app.modules.context_assembly.service import filter_item
 from app.modules.context_assembly.service import format_card_value
 from app.modules.context_assembly.service import iso_datetime
+from app.modules.document_intelligence.service import build_folder_document_intelligence_artifact
+from app.modules.document_intelligence.service import refresh_folder_document_intelligence_card
 from app.modules.llm import service as llm_service
 from app.modules.llm.adapters import LLMProviderError
 from app.modules.llm.budget import build_prompt_budget
 from app.modules.llm.budget import estimate_json_tokens
 from app.modules.llm.budget import estimate_message_tokens
 from app.modules.llm.budget import estimate_text_tokens
+from app.modules.llm.budget import get_model_max_input_tokens
 from app.modules.llm.budget import get_model_max_output_tokens
 from app.modules.llm.budget import is_context_limit_error
+from app.modules.llm.debug import append_task_debug_artifacts
+from app.modules.llm.debug import write_llm_debug_artifact
 from app.modules.parsing.models import Chunk
 from app.modules.prompts.service import get_active_prompt
 from app.modules.prompts.service import render_prompt
 from app.modules.tasks.models import Task
+from app.modules.tasks.schemas import TaskSummary as TaskSummarySchema
 from app.modules.tokens.models import TokenUsage
 from app.modules.tokens.service import estimate_cost
 from app.modules.tokens.service import record_token_usage
@@ -60,6 +60,11 @@ from .schemas import AnswerSections
 from .schemas import AskRequest
 from .schemas import AskResponse
 
+INLINE_CHUNK_ID_PATTERN = re.compile(
+    r"(?P<full>(?:<|\[|\()?\s*(?:chunk_id|chunk)\s*[:=]\s*(?P<chunk_id>[A-Za-z0-9][A-Za-z0-9_-]{2,})\s*(?:>|\]|\))?)",
+    re.IGNORECASE,
+)
+
 
 class AskServiceError(ValueError):
     pass
@@ -67,6 +72,10 @@ class AskServiceError(ValueError):
 
 class AskModelError(RuntimeError):
     pass
+
+
+def serialize_task_summary(task: Task) -> dict[str, Any]:
+    return TaskSummarySchema.model_validate(task).model_dump(mode="json")
 
 
 def run_ask_pipeline(
@@ -111,27 +120,14 @@ def run_ask_pipeline(
                 "confidence": intent_route.confidence,
             },
         )
-        if not intent_route.should_use_knowledge_pipeline:
-            response = build_intent_routed_response(
-                db,
-                question=question,
-                request=request,
-                user=user,
-                filters=filters,
-                task=task,
-                intent_route=intent_route,
-            )
-            finish_intent_routed_task(db, task=task, response=response, intent_route=intent_route)
-            return response
-
         record_ask_stage(
             db,
             task=task,
             stage="document_card_navigation",
-            label="文档卡片导航",
+            label="文件夹理解导航",
             progress=25,
             details={
-                "policy": "model_selects_files_from_document_cards_then_backend_reads_selected_files",
+                "policy": "model_reads_folder_document_then_selects_files",
                 "budget_mode": request.budget_mode,
                 "folder_id": request.folder_id,
             },
@@ -149,7 +145,7 @@ def run_ask_pipeline(
             db,
             task=task,
             stage="document_card_navigation",
-            label="文档卡片导航",
+            label="文件夹理解导航",
             progress=35,
             details=card_navigation["summary"],
         )
@@ -164,6 +160,25 @@ def run_ask_pipeline(
             settings=settings,
         )
         bind_context_to_task(db, context=context, task=task)
+        append_task_debug_artifacts(
+            db,
+            task,
+            write_llm_debug_artifact(
+                settings,
+                task_id=task.id,
+                stage="source_pack",
+                direction="assembled",
+                payload={
+                    "question": question,
+                    "llm_context": context.llm_context,
+                    "llm_context_summary": context.llm_context_summary,
+                    "included_documents": context.included_documents,
+                    "evidence_annotations": context.evidence_annotations,
+                    "sources": context.sources,
+                    "filtered_content": context.filtered_content,
+                },
+            ),
+        )
         record_ask_stage(
             db,
             task=task,
@@ -193,33 +208,19 @@ def run_ask_pipeline(
         )
 
         model_config = llm_service.get_active_model_config(db)
-        reading_result: GlobalReadingResult | None = None
-        if should_use_global_reading(context=context, settings=settings, config=model_config):
-            record_ask_stage(
-                db,
-                task=task,
-                stage="global_knowledge_reading",
-                label="分批阅读知识库",
-                progress=63,
-                details={
-                    "reason": "Context exceeds safe single-call prompt budget or broad folder scope requires multi-pass reading.",
-                    "llm_context_summary": context.llm_context_summary,
-                },
-            )
-            reading_result = run_global_reading(
-                db,
-                question=question,
-                context=context,
-                user=user,
-                settings=settings,
-                task=task,
-                pipeline_started_at=pipeline_started_at,
-            )
-            merge_reading_sources_into_context(context, reading_result)
-            context.llm_context_summary = {
-                **(context.llm_context_summary or {}),
-                "global_reading": reading_result.summary,
-            }
+        record_ask_stage(
+            db,
+            task=task,
+            stage="answer_material_preparation",
+            label="准备完整原文材料",
+            progress=63,
+            details={
+                "policy": "document_card_selected_files_full_chunks_in_document_order",
+                "selected_file_count": len(context.included_documents),
+                "selected_chunk_count": len(context.evidence_annotations),
+                "model_context_window": getattr(model_config, "context_window_tokens", None) if model_config else None,
+            },
+        )
 
         record_ask_stage(
             db,
@@ -234,41 +235,17 @@ def run_ask_pipeline(
             question=question,
             request=request,
             context=context,
-            reading_result=reading_result,
+            card_navigation=card_navigation,
             user=user,
             settings=settings,
             task=task,
             pipeline_started_at=pipeline_started_at,
         )
-        record_ask_stage(
-            db,
-            task=task,
-            stage="evidence_verification",
-            label="核验证据与推导",
-            progress=84,
-            details={
-                "model_available": bool(model_status.get("available")),
-                "estimated_message_tokens": model_status.get("estimated_message_tokens"),
-                "context_window_tokens": model_status.get("context_window_tokens"),
-            },
-        )
-        verification, verification_usage = verify_answer_evidence(
-            db,
-            question=question,
-            request=request,
-            context=context,
+        verification, insufficient_evidence = build_direct_answer_evidence(
             sections=sections,
-            user=user,
-            settings=settings,
-            task=task,
-            pipeline_started_at=pipeline_started_at,
-        )
-        sections, insufficient_evidence, model_supplement_used = apply_verification_policy(
-            sections=sections,
-            verification=verification,
             context=context,
-            allow_model_supplement=request.allow_model_supplement,
         )
+        model_supplement_used = False
         record_ask_stage(
             db,
             task=task,
@@ -281,8 +258,7 @@ def run_ask_pipeline(
             },
         )
         answer = render_answer(sections)
-        reading_usages = reading_result.token_usages if reading_result else []
-        token_usage = aggregate_token_usage(context.token_usage, card_navigation.get("token_usage"), *reading_usages, final_usage, verification_usage)
+        token_usage = aggregate_token_usage(context.token_usage, card_navigation.get("token_usage"), final_usage)
         verified_sources, verified_markers = build_verified_sources_and_markers(
             db,
             context=context,
@@ -305,9 +281,9 @@ def run_ask_pipeline(
             insufficient_evidence=insufficient_evidence,
             model_supplement_used=model_supplement_used,
             conflicting_sources=context.conflicting_sources,
-            direct_evidence=verification.get("direct_evidence") if isinstance(verification.get("direct_evidence"), list) else [],
-            derived_evidence=verification.get("derived_evidence") if isinstance(verification.get("derived_evidence"), list) else [],
-            derivation_traces=verification.get("derivation_traces") if isinstance(verification.get("derivation_traces"), list) else [],
+            direct_evidence=[],
+            derived_evidence=[],
+            derivation_traces=[],
             trace_id=context.trace_id,
             context_assembly_id=context.context_assembly_id,
             evidence_verification=verification,
@@ -318,7 +294,7 @@ def run_ask_pipeline(
             response=response,
             context=context,
             final_usage=final_usage,
-            verification_usage=verification_usage,
+            verification_usage=None,
         )
         return response
     except Exception as exc:
@@ -414,6 +390,7 @@ def record_ask_stage(
     label: str,
     progress: int,
     details: dict[str, Any] | None = None,
+    commit: bool = False,
 ) -> None:
     task.progress = max(int(task.progress or 0), progress)
     task.result = {
@@ -421,7 +398,7 @@ def record_ask_stage(
         **build_ask_stage_snapshot(task=task, stage=stage, label=label, progress=task.progress, details=details),
     }
     db.flush()
-    if is_async_ask_task(task):
+    if commit or is_async_ask_task(task):
         db.commit()
 
 
@@ -460,89 +437,6 @@ def build_ask_stage_snapshot(
     }
 
 
-def build_intent_routed_response(
-    db: Session,
-    *,
-    question: str,
-    request: AskRequest,
-    user: User,
-    filters: dict[str, Any],
-    task: Task,
-    intent_route: IntentRoute,
-) -> AskResponse:
-    visible_files = list_visible_files(db, user=user, filters=filters)
-    ready_count = sum(1 for file in visible_files if file.file_status == "ready" or file.index_status == "succeeded")
-    if intent_route.intent == "workspace_status":
-        if visible_files:
-            answer = f"可以。我能看到当前知识库中 {len(visible_files)} 个可访问文件，其中 {ready_count} 个已处理完成，可用于基于文件的问答。"
-        else:
-            answer = "当前还没有可访问的上传文档。上传并处理完成后，我就可以基于文件回答。"
-    else:
-        answer = "你好，我在。你可以上传文档后直接提问，我会基于文件内容回答。"
-
-    return AskResponse(
-        task_id=task.id,
-        answer=answer,
-        status="intent_routed",
-        answer_sections=AnswerSections(knowledge_based=answer, model_supplement=None),
-        model_status={
-            "available": False,
-            "reason": "intent_router_short_circuit",
-        },
-        assembled_context_summary={
-            "mode": "intent_routed",
-            "intent_route": intent_route.model_dump(),
-            "visible_file_count": len(visible_files),
-            "ready_file_count": ready_count,
-            "grounded_in_uploaded_files": False,
-            "question": question,
-            "folder_id": request.folder_id,
-            "open_file_ids": request.open_file_ids,
-        },
-        attention_hints=[],
-        sources=[],
-        source_markers=[],
-        token_usage=None,
-        insufficient_evidence=False,
-        model_supplement_used=False,
-        conflicting_sources=[],
-        trace_id=None,
-        context_assembly_id=None,
-        evidence_verification={
-            "status": "skipped",
-            "reason": "intent_router_short_circuit",
-            "source_bindings": [],
-        },
-    )
-
-
-def finish_intent_routed_task(db: Session, *, task: Task, response: AskResponse, intent_route: IntentRoute) -> None:
-    stage_snapshot = build_ask_stage_snapshot(
-        task=task,
-        stage="completed",
-        label="完成",
-        progress=100,
-        details={"status": response.status, "intent": intent_route.intent},
-    )
-    task.status = "succeeded"
-    task.progress = 100
-    task.finished_at = datetime.now(timezone.utc)
-    task.result = {
-        "ask_response": response.model_dump(),
-        "intent_route": intent_route.model_dump(),
-        "answer_sections": response.answer_sections.model_dump(),
-        "source_markers": [],
-        "context_assembly_id": None,
-        "trace_id": None,
-        **stage_snapshot,
-    }
-    task.error_code = None
-    task.error_message = None
-    db.flush()
-    if is_async_ask_task(task):
-        db.commit()
-
-
 def run_document_card_navigation(
     db: Session,
     *,
@@ -555,69 +449,110 @@ def run_document_card_navigation(
 ) -> dict[str, Any]:
     visible_files = list_visible_files(db, user=user, filters=filters)
     cards = load_document_cards(db, files=visible_files)
-    manifest = build_document_card_manifest(files=visible_files, cards=cards)
+    folder_scope = db.get(FolderNode, filters["folder_id"]) if filters.get("folder_id") else None
+    folder_document_intelligence = build_folder_document_intelligence_for_navigation(
+        db,
+        folder=folder_scope,
+        visible_files=visible_files,
+        cards=cards,
+        user=user,
+    )
     base_result = {
         "attention_hints": [],
         "selected_file_ids": [],
         "selected_chunk_ids": [],
         "needs_full_reading": False,
+        "selection_mode": "none",
+        "folder_document_intelligence": folder_document_intelligence,
+        "response_id": None,
+        "response_total_tokens": 0,
         "token_usage": None,
         "summary": {
             "status": "skipped",
-            "reason": "no_document_cards",
+            "reason": "no_visible_files" if not visible_files else "no_document_cards",
             "visible_file_count": len(visible_files),
             "document_card_count": len(cards),
+            "folder_document_file_count": folder_document_intelligence.get("file_count") if folder_document_intelligence else 0,
         },
     }
-    if not manifest:
+    if not visible_files:
         return base_result
 
     config = llm_service.get_active_model_config(db)
     if not config:
         return {
             **base_result,
-            "summary": {**base_result["summary"], "reason": "no_active_model_config", "document_card_count": len(cards)},
+            "summary": {
+                **base_result["summary"],
+                "reason": "no_active_model_config",
+                "document_card_count": len(cards),
+                "folder_document_file_count": folder_document_intelligence.get("file_count") if folder_document_intelligence else 0,
+            },
         }
 
     payload = {
         "question": question,
-        "scope_policy": (
-            "请先阅读文档理解卡，而不是要求系统全文扫描。你只需要判断应该精读哪些文件。"
-            "只有用户明确要求全量审计/逐份全文，或文档卡片无法支持定位时，才声明 needs_full_reading=true。"
-        ),
-        "document_cards": manifest,
-        "output_contract": {
-            "selected_files": [{"file_id": "<真实 file_id>", "reason": "为什么需要精读该文件"}],
-            "needs_full_reading": False,
-            "full_read_reason": None,
-            "question_understanding": "一句话说明问题语义和要找的证据类型",
-        },
+        "folder_document_intelligence": coerce_text(folder_document_intelligence.get("card_markdown")),
     }
     messages = [
         {
             "role": "system",
             "content": (
-                "你是 Recollo（拾卷）的文档卡片导航模型。你的任务不是回答用户问题，"
-                "而是基于文件夹内的文档理解卡、摘要、关键词、实体、版本时间和高价值位置，"
-                "选择后续需要精读的文件 file_id。"
-                "不要编造 id；只能使用 payload.document_cards 中出现的 file_id。"
-                "优先选择少量高价值文件，让系统按你的选择打开原文 chunks。"
-                "如果需要跨文件比较、排序或归纳，应选择参与比较范围内的相关文件。"
-                "除非问题明确要求全量阅读，或文档卡片明显不足以定位，否则不要请求全量阅读。"
-                "请输出可解析的 JSON 对象。"
+                "你是 Recollo（拾卷）的文件夹文档理解导航模型。"
+                "你只需要阅读用户问题和 folder_document_intelligence 这一个文件夹级文档理解文件，"
+                "不要要求或假设已经看过任何原始文件。"
+                "根据问题自行判断后续需要精读哪些文件，可以选择一个或多个文件。"
+                "如果需要读取全部文件，请把文档理解文件中全部真实 file_id 放入 selected_file_ids。"
+                "不要因为文件数量多而缩小范围，也不要让固定问题类型或系统规则代替你的判断。"
+                "请只输出一个可解析的 JSON 对象，格式为："
+                "{\"selection_mode\":\"selected_files\","
+                "\"selected_file_ids\":[\"文档理解文件中真实存在的 file_id\"],"
+                "\"question_understanding\":\"问题理解\",\"coverage_reason\":\"选择范围理由\"}。"
+                "不要编造 file_id。"
             ),
         },
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
+    append_task_debug_artifacts(
+        db,
+        task,
+        write_llm_debug_artifact(
+            settings,
+            task_id=task.id,
+            stage="document_card_navigation",
+            direction="request",
+            payload={
+                "provider": config.provider,
+                "model": config.model_name,
+                "messages": messages,
+            },
+        ),
+    )
     try:
         result = llm_service.call_chat_completion(
             config=config,
             messages=messages,
             settings=settings,
-            max_tokens=min(get_model_max_output_tokens(config, settings), 900),
+            max_tokens=None,
             timeout_seconds=remaining_ask_timeout_seconds(settings=settings, pipeline_started_at=pipeline_started_at),
         )
     except LLMProviderError as exc:
+        append_task_debug_artifacts(
+            db,
+            task,
+            write_llm_debug_artifact(
+                settings,
+                task_id=task.id,
+                stage="document_card_navigation",
+                direction="error",
+                payload={
+                    "provider": config.provider,
+                    "model": config.model_name,
+                    "error_code": exc.code,
+                    "error_message": exc.message,
+                },
+            ),
+        )
         usage = record_document_card_navigation_usage(
             db,
             task=task,
@@ -628,18 +563,29 @@ def run_document_card_navigation(
             code=exc.code,
             message=exc.message,
         )
-        return {
-            **base_result,
-            "token_usage": usage,
-            "summary": {
-                "status": "failed",
-                "reason": exc.code,
-                "message": exc.message,
-                "visible_file_count": len(visible_files),
-                "document_card_count": len(cards),
-            },
-        }
+        raise AskModelError(f"文件夹文档理解导航失败：{exc.message}") from exc
 
+    append_task_debug_artifacts(
+        db,
+        task,
+        write_llm_debug_artifact(
+            settings,
+            task_id=task.id,
+            stage="document_card_navigation",
+            direction="response",
+                payload={
+                    "provider": config.provider,
+                    "model": config.model_name,
+                    "response_id": result.response_id,
+                    "response_status": result.response_status,
+                    "content": result.content,
+                    "latency_ms": result.latency_ms,
+                    "prompt_tokens": result.prompt_tokens,
+                    "completion_tokens": result.completion_tokens,
+                    "total_tokens": result.total_tokens,
+                },
+        ),
+    )
     usage = record_document_card_navigation_usage(
         db,
         task=task,
@@ -652,46 +598,125 @@ def run_document_card_navigation(
     try:
         selection = parse_model_json(result.content)
     except Exception as exc:
-        return {
-            **base_result,
-            "token_usage": usage,
-            "summary": {
-                "status": "invalid_output",
-                "reason": str(exc),
-                "visible_file_count": len(visible_files),
-                "document_card_count": len(cards),
-            },
-        }
+        if config.api_protocol != "responses" or not result.response_id:
+            raise AskModelError(f"文件夹文档理解导航没有返回可解析的文件选择结果：{exc}") from exc
+        repair_input = response_input_text(
+            "上一轮导航输出没有形成可解析 JSON。请不要重新解释问题，只输出一个 JSON 对象，"
+            "根据用户问题自行选择需要精读的文件，严格使用文件夹文档理解文件中已有的 file_id。格式："
+            "{\"selection_mode\":\"selected_files\",\"selected_file_ids\":[\"真实file_id\"],"
+            "\"question_understanding\":\"...\",\"coverage_reason\":\"...\"}。"
+        )
+        try:
+            repair_result = llm_service.call_response(
+                config=config,
+                input_items=repair_input,
+                previous_response_id=result.response_id,
+                settings=settings,
+                max_tokens=None,
+                timeout_seconds=remaining_ask_timeout_seconds(settings=settings, pipeline_started_at=pipeline_started_at),
+            )
+            append_task_debug_artifacts(
+                db,
+                task,
+                write_llm_debug_artifact(
+                    settings,
+                    task_id=task.id,
+                    stage="document_card_navigation_repair",
+                    direction="response",
+                    payload={
+                        "provider": config.provider,
+                        "model": config.model_name,
+                        "previous_response_id": result.response_id,
+                        "response_id": repair_result.response_id,
+                        "response_status": repair_result.response_status,
+                        "content": repair_result.content,
+                        "prompt_tokens": repair_result.prompt_tokens,
+                        "completion_tokens": repair_result.completion_tokens,
+                        "total_tokens": repair_result.total_tokens,
+                    },
+                ),
+            )
+            selection = parse_model_json(repair_result.content)
+            result = repair_result
+            usage = record_document_card_navigation_usage(
+                db,
+                task=task,
+                user=user,
+                config=config,
+                result=repair_result,
+                success=True,
+            )
+        except Exception as repair_exc:
+            raise AskModelError(f"文件夹文档理解导航重试后仍未返回可解析的文件选择结果：{repair_exc}") from repair_exc
 
-    hints, selected_file_ids, selected_chunk_ids = build_card_navigation_hints(
-        db,
-        user=user,
-        files=visible_files,
-        selection=selection,
+    selection_mode = normalize_navigation_selection_mode(
+        selection.get("selection_mode")
+        or selection.get("scope_mode")
+        or selection.get("reading_scope")
+        or selection.get("mode")
     )
     needs_full_reading = bool(
         selection.get("needs_full_reading")
         or selection.get("need_full_reading")
         or selection.get("requires_full_reading")
         or selection.get("full_read_required")
+        or selection_mode == "whole_folder"
+    )
+    selection_for_hints = selection
+    if needs_full_reading:
+        selected_file_ids = [file.id for file in visible_files]
+        selection_for_hints = {
+            **selection,
+            "selected_files": [{"file_id": file_id, "reason": "模型选择 whole_folder"} for file_id in selected_file_ids],
+        }
+    hints, selected_file_ids, selected_chunk_ids = build_card_navigation_hints(
+        db,
+        user=user,
+        files=visible_files,
+        selection=selection_for_hints,
     )
     return {
         "attention_hints": hints,
         "selected_file_ids": selected_file_ids,
         "selected_chunk_ids": [],
         "needs_full_reading": needs_full_reading,
+        "selection_mode": selection_mode,
+        "folder_document_intelligence": folder_document_intelligence,
+        "response_id": result.response_id,
+        "response_total_tokens": result.total_tokens,
         "token_usage": usage,
         "summary": {
             "status": "succeeded",
             "visible_file_count": len(visible_files),
             "document_card_count": len(cards),
+            "folder_document_file_count": folder_document_intelligence.get("file_count") if folder_document_intelligence else 0,
+            "folder_document_card_count": folder_document_intelligence.get("card_count") if folder_document_intelligence else 0,
+            "folder_document_version_hash": folder_document_intelligence.get("version_hash") if folder_document_intelligence else None,
             "selected_file_count": len(selected_file_ids),
             "selected_chunk_count": 0,
             "needs_full_reading": needs_full_reading,
+            "selection_mode": selection_mode,
             "full_read_reason": selection.get("full_read_reason") or selection.get("reason"),
             "question_understanding": selection.get("question_understanding") or selection.get("question_meaning"),
+            "coverage_reason": selection.get("coverage_reason") or selection.get("coverage") or selection.get("reason"),
         },
     }
+
+
+def build_folder_document_intelligence_for_navigation(
+    db: Session,
+    *,
+    folder: FolderNode | None,
+    visible_files: list[File],
+    cards: dict[str, DocumentIntelligenceCard],
+    user: User,
+) -> dict[str, Any]:
+    if folder:
+        card = refresh_folder_document_intelligence_card(db, folder=folder, user=user)
+        if card:
+            return serialize_folder_document_intelligence_card(card, folder=folder)
+    artifact = build_folder_document_intelligence_artifact(folder=folder, files=visible_files, cards=cards)
+    return artifact
 
 
 def load_document_cards(db: Session, *, files: list[File]) -> dict[str, DocumentIntelligenceCard]:
@@ -738,6 +763,33 @@ def build_document_card_manifest(*, files: list[File], cards: dict[str, Document
             }
         )
     return manifest
+
+
+def serialize_folder_document_intelligence_card(
+    card: FolderDocumentIntelligenceCard,
+    *,
+    folder: FolderNode | None = None,
+) -> dict[str, Any]:
+    manifest = card.manifest if isinstance(card.manifest, dict) else {}
+    if not manifest and isinstance(card.manifest, list):
+        manifest = {"files": card.manifest}
+    return {
+        "card_id": card.id,
+        "folder_id": card.folder_node_id,
+        "folder_name": folder.name if folder else manifest.get("folder_name"),
+        "folder_path": folder.display_path if folder else manifest.get("folder_path"),
+        "status": card.status,
+        "card_markdown": coerce_text(card.card_markdown),
+        "manifest": manifest,
+        "file_count": card.file_count,
+        "card_count": manifest.get("card_count") if isinstance(manifest, dict) else None,
+        "source_file_ids": card.source_file_ids or [],
+        "source_card_ids": card.source_card_ids or [],
+        "version_hash": card.version_hash,
+        "error_message": card.error_message,
+        "updated_at": card.updated_at.isoformat() if card.updated_at else None,
+        "created_at": card.created_at.isoformat() if card.created_at else None,
+    }
 
 
 def compact_card_sections(value: Any) -> list[dict[str, Any]]:
@@ -811,6 +863,28 @@ def selected_ids_from_model(selection: dict[str, Any], key: str, id_key: str) ->
         elif isinstance(item, dict):
             ids.append(coerce_text(item.get(id_key) or item.get("id")))
     return [item for item in ids if item]
+
+
+def normalize_navigation_selection_mode(value: Any) -> str:
+    text = coerce_text(value).lower().replace("-", "_").replace(" ", "_")
+    if not text:
+        return "selected_files"
+    aliases = {
+        "all": "whole_folder",
+        "all_files": "whole_folder",
+        "all_visible_files": "whole_folder",
+        "entire": "whole_folder",
+        "entire_folder": "whole_folder",
+        "full": "whole_folder",
+        "full_folder": "whole_folder",
+        "folder": "whole_folder",
+        "whole": "whole_folder",
+        "whole_folder": "whole_folder",
+        "selected": "selected_files",
+        "selected_file": "selected_files",
+        "selected_files": "selected_files",
+    }
+    return aliases.get(text, text)
 
 
 def unique_strings(values: list[str]) -> list[str]:
@@ -937,22 +1011,25 @@ def build_selected_file_source_pack(
     settings: Settings,
 ) -> ContextAssemblyResponse:
     model_config = llm_service.get_active_model_config(db)
+    source_file_ids = selected_file_ids
+    if not model_config:
+        source_file_ids = unique_strings([*selected_file_ids, *request.open_file_ids])
     prompt_budget = build_prompt_budget(
         config=model_config,
         settings=settings,
         requested_context_tokens=int(settings.max_context_tokens or 0) or None,
     )
+    selection_mode = normalize_navigation_selection_mode(card_navigation.get("selection_mode"))
+    full_reading_requested = bool(card_navigation.get("needs_full_reading") or selection_mode == "whole_folder")
     selected_files = select_source_pack_files(
         db,
         user=user,
         filters=filters,
-        selected_file_ids=selected_file_ids,
-        open_file_ids=request.open_file_ids,
+        selected_file_ids=source_file_ids,
         budget_mode=request.budget_mode,
         settings=settings,
+        full_reading_requested=full_reading_requested,
     )
-    if not selected_files:
-        selected_files = list_visible_files(db, user=user, filters=filters)[: max(int(settings.context_global_max_files), 1)]
 
     trace = create_source_pack_trace(
         db,
@@ -974,19 +1051,25 @@ def build_selected_file_source_pack(
         question=question,
         card_navigation=card_navigation,
         included_documents=included_documents,
-        evidence_annotations=evidence_annotations,
     )
     llm_context_summary = {
-        "source_pack_mode": "document_card_selected_files",
+        "source_pack_mode": "folder_document_full_reading" if full_reading_requested else "folder_document_selected_files",
         "selected_file_count": len(selected_files),
         "document_count": len(included_documents),
         "document_card_count": sum(1 for document in included_documents if document.get("document_intelligence_card")),
         "evidence_anchor_count": len(evidence_annotations),
         "card_first_context": True,
-        "model_requested_full_reading": bool(card_navigation.get("needs_full_reading")),
+        "model_requested_full_reading": full_reading_requested,
         "selected_file_ids": [file.id for file in selected_files],
+        "folder_document_intelligence": {
+            "card_id": (card_navigation.get("folder_document_intelligence") or {}).get("card_id"),
+            "folder_id": (card_navigation.get("folder_document_intelligence") or {}).get("folder_id"),
+            "file_count": (card_navigation.get("folder_document_intelligence") or {}).get("file_count"),
+            "card_count": (card_navigation.get("folder_document_intelligence") or {}).get("card_count"),
+            "version_hash": (card_navigation.get("folder_document_intelligence") or {}).get("version_hash"),
+        },
         "document_card_navigation": card_navigation.get("summary"),
-        "compression_policy": "document_cards_then_selected_file_chunks",
+        "compression_policy": "folder_document_then_selected_file_full_chunks",
         "estimated_tokens": estimate_text_tokens(llm_context),
         "compression_level": 0,
     }
@@ -1029,13 +1112,14 @@ def build_selected_file_source_pack(
         token_budget={
             "mode": request.budget_mode,
             "max_context_tokens": prompt_budget.model_context_window,
-            "max_output_tokens": prompt_budget.max_output_tokens,
-            "available_context_tokens": prompt_budget.available_prompt_tokens,
-            "model_context_window": prompt_budget.model_context_window,
-            "safety_margin_tokens": prompt_budget.safety_margin_tokens,
-            "requested_context_tokens": prompt_budget.requested_context_tokens,
-            "max_tokens_per_file": settings.max_tokens_per_file,
-        },
+        "max_output_tokens": prompt_budget.max_output_tokens,
+        "available_context_tokens": prompt_budget.available_prompt_tokens,
+        "model_context_window": prompt_budget.model_context_window,
+        "safety_margin_tokens": prompt_budget.safety_margin_tokens,
+        "requested_context_tokens": prompt_budget.requested_context_tokens,
+        "max_tokens_per_file": settings.max_tokens_per_file,
+        "selected_file_chunk_policy": "all_chunks_no_system_scoring",
+    },
         token_estimate=token_estimate,
         included_content_ref=None,
         filtered_content=filtered_content,
@@ -1071,7 +1155,14 @@ def build_selected_file_source_pack(
             "folder_count": len(included_folders),
             "document_count": len(included_documents),
             "source_count": len(sources),
-            "folders": [],
+            "folders": [
+                {
+                    "folder_id": folder.get("folder_id"),
+                    "folder_path": folder.get("folder_path"),
+                    "scope_name": folder.get("scope_name"),
+                }
+                for folder in included_folders
+            ],
             "documents": [{"file_id": document["file_id"], "file_name": document["file_name"]} for document in included_documents],
         },
         attention_hints=[],
@@ -1115,12 +1206,14 @@ def select_source_pack_files(
     user: User,
     filters: dict[str, Any],
     selected_file_ids: list[str],
-    open_file_ids: list[str],
     budget_mode: str,
     settings: Settings,
+    full_reading_requested: bool = False,
 ) -> list[File]:
     visible_files = {file.id: file for file in list_visible_files(db, user=user, filters=filters)}
-    ordered_ids = unique_strings([*open_file_ids, *selected_file_ids])
+    if full_reading_requested:
+        return list(visible_files.values())
+    ordered_ids = unique_strings(selected_file_ids)
     selected: list[File] = []
     seen: set[str] = set()
     for file_id in ordered_ids:
@@ -1131,14 +1224,7 @@ def select_source_pack_files(
         if not file:
             continue
         selected.append(file)
-    if selected:
-        max_files = int(settings.context_global_max_files if budget_mode == "global_reasoning" else settings.context_balanced_max_files)
-        return selected[: max(max_files, 1)]
-    visible = list(visible_files.values())
-    if not visible:
-        return []
-    max_files = int(settings.context_global_max_files if budget_mode == "global_reasoning" else settings.context_balanced_max_files)
-    return visible[: max(max_files, 1)]
+    return selected
 
 
 def folder_anchor(folder: FolderNode) -> dict[str, Any]:
@@ -1188,15 +1274,21 @@ def render_source_pack_context(
     question: str,
     card_navigation: dict[str, Any],
     included_documents: list[dict[str, Any]],
-    evidence_annotations: list[dict[str, Any]],
 ) -> str:
+    folder_document = card_navigation.get("folder_document_intelligence") if isinstance(card_navigation.get("folder_document_intelligence"), dict) else {}
     lines = [
         "# Recollo 源包",
         f"用户问题：{question}",
         "这一段不是让模型重新做导航，而是把文档卡选中的文件原文直接提供给模型。",
-        "回答时只需要使用下面的原文 chunk 和其稳定 chunk_id 生成答案与来源绑定。",
-        "不要在回答正文中展示 chunk_id；chunk_id 只用于 source_bindings / citations / 小红点绑定。",
+        "回答时只需要使用下面的原文 chunk 和其稳定 chunk_id 生成 answer 与 chunk_ids。",
+        "不要在回答正文中展示 chunk_id；chunk_id 只用于后端来源绑定和前端小红点。",
         f"文档卡导航摘要：{card_navigation.get('summary')}",
+        "",
+        "## 文件夹文档理解文件",
+        f"文件夹：{folder_document.get('folder_path') or ''}",
+        f"文件数：{folder_document.get('file_count') or 0} | 卡片数：{folder_document.get('card_count') or 0}",
+        f"版本：{folder_document.get('version_hash') or ''}",
+        trim_text_to_tokens(coerce_text(folder_document.get("card_markdown")), 5000),
         "",
         "## 文档卡选择结果",
     ]
@@ -1214,14 +1306,6 @@ def render_source_pack_context(
         for section in document.get("content_sections") or []:
             lines.append(f"\n[chunk:{section.get('chunk_id')} file_id:{document.get('file_id')} index:{section.get('chunk_index')} title:{section.get('title_path') or ''}]")
             lines.append(section.get("content") or "")
-    lines.append("")
-    lines.append("## 绑定证据")
-    for annotation in evidence_annotations[:80]:
-        lines.append(
-            f"- file={annotation.get('file_name')} chunk_id={annotation.get('chunk_id')} index={annotation.get('chunk_index')} "
-            f"reason={annotation.get('reason')}"
-        )
-        lines.append(f"  摘录：{annotation.get('excerpt') or ''}")
     return "\n".join(lines).strip()
 
 
@@ -1238,8 +1322,6 @@ def build_source_pack_documents(
     selected_chunks: list[Chunk] = []
     included_folders: list[dict[str, Any]] = []
     seen_folder_ids: set[str] = set()
-    remaining_budget = int(settings.max_context_tokens or settings.default_model_context_window_tokens)
-    remaining_budget = max(remaining_budget - 1200, 1024)
 
     for file in files:
         if file.folder_node and file.folder_node.id not in seen_folder_ids:
@@ -1275,17 +1357,11 @@ def build_source_pack_documents(
         )
         if not chunks:
             filtered_content.append(filter_item("file", file.id, "empty_or_unextractable_content", "File has no usable chunks.", file=file))
-        file_budget = min(int(settings.max_tokens_per_file), max(remaining_budget, 0))
-        chosen, chunk_filtered = select_chunks_for_source_pack(
-            chunks=chunks,
-            question=question,
-            file_budget=file_budget,
-        )
-        filtered_content.extend(chunk_filtered)
-        chunk_tokens = sum(section["token_count_estimate"] for section in chosen)
-        remaining_budget = max(remaining_budget - chunk_tokens, 0)
-        selected_chunk_models = [section.pop("chunk") for section in chosen]
-        selected_chunks.extend(selected_chunk_models)
+            continue
+
+        chunk_sections = [build_source_pack_chunk_section(chunk=chunk) for chunk in chunks]
+        chunk_tokens = sum(section["token_count_estimate"] for section in chunk_sections)
+        selected_chunks.extend(chunks)
         included_documents.append(
             {
                 "file_id": file.id,
@@ -1302,14 +1378,14 @@ def build_source_pack_documents(
                 "document_token_estimate": document.token_count_estimate,
                 "document_preview": trim_text_to_tokens(document.extracted_text_preview or "", 600),
                 "document_intelligence_card": serialize_document_card_for_source_pack(card, file=file),
-                "included_chunk_ids": [chunk.id for chunk in selected_chunk_models],
-                "content_sections": chosen,
+                "included_chunk_ids": [chunk.id for chunk in chunks],
+                "content_sections": chunk_sections,
                 "source_ref": source_ref_for_file(file),
-                "inclusion_reason": "文档卡选择的文件被直接读入源包。",
+                "inclusion_reason": "文档卡选择的文件被直接完整读入源包。",
                 "token_count_estimate": chunk_tokens,
             }
         )
-        for chunk in selected_chunk_models:
+        for chunk in chunks:
             evidence_annotations.append(
                 {
                     "chunk_id": chunk.id,
@@ -1333,104 +1409,20 @@ def build_source_pack_documents(
     return included_documents, evidence_annotations, filtered_content, selected_chunks, included_folders
 
 
-def select_chunks_for_source_pack(
-    *,
-    chunks: list[Chunk],
-    question: str,
-    file_budget: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    if file_budget <= 0:
-        return [], [filter_item("chunk", chunk.id, "over_token_budget", "No document token budget remained.") for chunk in chunks[:20]]
-
-    if not chunks:
-        return [], []
-
-    scored: list[tuple[float, int, Chunk]] = []
-    terms = query_terms(question)
-    question_norm = normalize_text(question)
-    score_query = any(token in question_norm for token in ("评分", "得分", "多少分", "几分", "score", "rating"))
-    for index, chunk in enumerate(chunks):
-        score = score_source_pack_chunk(chunk=chunk, question_terms=terms, question_norm=question_norm, score_query=score_query)
-        scored.append((score, index, chunk))
-
-    if sum(max(chunk.token_count_estimate, estimate_text_tokens(chunk.content)) for chunk in chunks) <= file_budget:
-        candidate_chunks = chunks
-    else:
-        ordered_indices: list[int] = []
-        seen: set[int] = set()
-        for score, index, _chunk in sorted(scored, key=lambda item: (item[0], -item[1]), reverse=True):
-            for neighbor in (index - 1, index, index + 1):
-                if neighbor < 0 or neighbor >= len(chunks) or neighbor in seen:
-                    continue
-                seen.add(neighbor)
-                ordered_indices.append(neighbor)
-        for index in range(len(chunks)):
-            if index not in seen:
-                ordered_indices.append(index)
-        candidate_chunks = [chunks[index] for index in ordered_indices]
-
-    selected: list[dict[str, Any]] = []
-    filtered: list[dict[str, Any]] = []
-    used = 0
-    for chunk in candidate_chunks:
-        raw_tokens = max(chunk.token_count_estimate, estimate_text_tokens(chunk.content))
-        remaining = file_budget - used
-        if remaining <= 0:
-            filtered.append(filter_item("chunk", chunk.id, "over_token_budget", "Chunk exceeded the per-file token budget."))
-            continue
-        content = chunk.content
-        truncated = False
-        if raw_tokens > remaining:
-            if not selected and remaining >= 64:
-                content = trim_text_to_tokens(content, remaining)
-                raw_tokens = estimate_text_tokens(content)
-                truncated = True
-                filtered.append(filter_item("chunk", chunk.id, "truncated_to_fit_budget", "Chunk was truncated to fit token budget."))
-            else:
-                filtered.append(filter_item("chunk", chunk.id, "over_token_budget", "Chunk exceeded the per-file token budget."))
-                continue
-        used += raw_tokens
-        selected.append(
-            {
-                "chunk": chunk,
-                "chunk_id": chunk.id,
-                "chunk_index": chunk.chunk_index,
-                "chunk_type": chunk.chunk_type,
-                "title_path": chunk.title_path,
-                "content": content,
-                "token_count_estimate": raw_tokens,
-                "source_ref": source_ref_for_chunk(file=chunk.file, chunk=chunk),
-                "source_anchor": chunk.ui_anchor or {},
-                "truncated": truncated,
-            }
-        )
-
-    selected_ids = {section["chunk_id"] for section in selected}
-    for chunk in chunks:
-        if chunk.id not in selected_ids:
-            filtered.append(filter_item("chunk", chunk.id, "not_in_source_pack", "Chunk was left out of the selected-file source pack."))
-    return selected, filtered[:80]
-
-
-def score_source_pack_chunk(*, chunk: Chunk, question_terms: list[str], question_norm: str, score_query: bool) -> float:
-    haystack = normalize_text(" ".join(filter(None, [chunk.title_path, chunk.search_text, chunk.content, chunk.file.original_name, chunk.file.display_path])))
-    score = 0.0
-    for term in question_terms[:40]:
-        if len(term) < 2:
-            continue
-        if term in haystack:
-            score += 1.0 if len(term) >= 3 else 0.45
-    if chunk.chunk_type == "table":
-        score += 0.8
-    if score_query and re.search(r"(评分|得分).{0,12}\d+\s*分", chunk.content):
-        score += 4.0
-    if score_query and re.search(r"\d+\s*分", chunk.content):
-        score += 1.5
-    if any(flag in question_norm for flag in ("负性事件", "negative events")) and "负性事件" in chunk.content:
-        score += 2.0
-    if chunk.title_path and any(term in normalize_text(chunk.title_path) for term in question_terms):
-        score += 0.7
-    return score
+def build_source_pack_chunk_section(*, chunk: Chunk) -> dict[str, Any]:
+    content = chunk.content or ""
+    token_count_estimate = max(chunk.token_count_estimate, estimate_text_tokens(content))
+    return {
+        "chunk_id": chunk.id,
+        "chunk_index": chunk.chunk_index,
+        "chunk_type": chunk.chunk_type,
+        "title_path": chunk.title_path,
+        "content": content,
+        "token_count_estimate": token_count_estimate,
+        "source_ref": source_ref_for_chunk(file=chunk.file, chunk=chunk),
+        "source_anchor": chunk.ui_anchor or {},
+        "truncated": False,
+    }
 
 
 def create_source_pack_trace(
@@ -1452,10 +1444,16 @@ def create_source_pack_trace(
         filters=filters,
         query_understanding={
             "task_type": "ask",
-            "selection_policy": "document_card_selected_files_only",
+            "selection_policy": "folder_document_then_selected_file_full_chunks",
             "selected_file_ids": [file.id for file in selected_files],
             "open_file_ids": request.open_file_ids,
             "document_card_navigation": card_navigation.get("summary"),
+            "folder_document_intelligence": {
+                "folder_id": (card_navigation.get("folder_document_intelligence") or {}).get("folder_id"),
+                "file_count": (card_navigation.get("folder_document_intelligence") or {}).get("file_count"),
+                "card_count": (card_navigation.get("folder_document_intelligence") or {}).get("card_count"),
+                "version_hash": (card_navigation.get("folder_document_intelligence") or {}).get("version_hash"),
+            },
         },
         folder_scope_refs=[{"folder_id": file.folder_node_id, "folder_path": file.folder_node.display_path if file.folder_node else None} for file in selected_files if file.folder_node_id],
         document_intelligence_refs=[
@@ -1476,10 +1474,11 @@ def create_source_pack_trace(
         relationship_hints=[],
         initial_candidates=[],
         scoring_details={
-            "policy": "ask_uses_document_cards_then_selected_file_source_pack",
+            "policy": "ask_uses_folder_document_then_selected_file_full_chunks",
             "open_file_ids": request.open_file_ids,
             "selected_file_count": len(selected_files),
             "needs_full_reading": bool(card_navigation.get("needs_full_reading")),
+            "selection_mode": normalize_navigation_selection_mode(card_navigation.get("selection_mode")),
         },
         rerank_model=None,
         rerank_result=None,
@@ -1541,58 +1540,46 @@ def build_final_answer_messages(
     llm_context: str,
     llm_context_summary: dict[str, Any],
     prompt_text: str,
-    reading_result: GlobalReadingResult | None = None,
     retry_reason: str | None = None,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    reading_payload = build_reading_answer_payload(reading_result)
+    answer_contract = {
+        "preferred_output": "JSON",
+        "required_fields": ["answer", "chunk_ids"],
+        "accepted_compatibility_fields": ["knowledge_based"],
+        "rules": [
+            "answer 只写最终给用户看的回答正文，不要把 chunk_id 写进正文。",
+            "chunk_ids 只填写回答实际使用的、输入原文中可见的真实 chunk_id。",
+            "不要输出 reading_notes、candidate_evidence、cited_evidence、source_ref、source_anchor 或任何中间阅读材料。",
+            "不要输出每个文件的摘要，不要输出分批阅读结果；你已经读完提供的全部选中文件原文，现在直接回答问题。",
+            "如果原文没有足够证据，answer 必须明确说明资料不足，chunk_ids 只填写实际使用的证据。",
+        ],
+    }
     payload = {
         "question": question,
         "task_prompt": request.task_prompt,
         "strict_knowledge": request.strict_knowledge,
-        "allow_model_supplement": request.allow_model_supplement,
         "insufficient_evidence_precheck": context.insufficient_evidence,
         "conflicting_sources": context.conflicting_sources[:8],
-        "source_catalog": compact_source_catalog(context.sources),
         "llm_context_summary": llm_context_summary,
-        "knowledge_source_mode": "global_reading_ledger" if reading_payload else "single_context_package",
-        "evidence_contract": {
-            "direct_evidence": "direct_evidence 指上传文件 chunk 直接陈述的事实。",
-            "derived_evidence": (
-                "derived_evidence 指由多个上传文件事实经过比较、排序、排名、计算或归纳得到的结论。"
-                "只要输入事实全部来自 llm_context 或 reading_ledger，且回答正文说明推导依据、样本范围和限制，"
-                "就允许输出推导结论。"
-            ),
-            "source_grounding": (
-                "请在自然回答中尽量基于提供的知识来源作答。来源绑定只用于生成前端小红点；"
-                "不要因为某个补充说明无法绑定来源而拒绝回答，也不要把来源分类展示成生硬的分区。"
-            ),
-            "source_marker_policy": (
-                "source_markers 只绑定参与直接事实或间接推导的原始 chunks，包括推导输入；"
-                "不要为推导结论本身虚构 marker。"
-            ),
-        },
+        "knowledge_source_mode": "selected_files_full_raw_chunks",
+        "answer_contract": answer_contract,
         "prompt_instructions": prompt_text,
+        "llm_context": llm_context,
     }
-    if reading_payload:
-        payload["reading_ledger"] = reading_payload
-    else:
-        payload["llm_context"] = llm_context
     if retry_reason:
         payload["retry_reason"] = retry_reason
     messages = [
         {
             "role": "system",
             "content": (
-                "你是 Recollo（拾卷）的最终知识推理模型。请遵循用户提示词，基于 payload 中提供的知识来源回答。"
-                "如果可以，请返回可解析的结构化对象；如果直接输出自然语言，后端会把它作为 knowledge_based。"
-                "knowledge_based 只能使用 payload 中提供的知识来源：当 knowledge_source_mode 为 "
-                "single_context_package 时使用 llm_context；当其为 global_reading_ledger 时使用 reading_ledger。"
-                "你可以回答开放式总结、报告、比较、排名、趋势、归纳和分析问题，也可以基于上传文件事实进行"
-                "比较、排序、计算或综合推导；但所有输入事实必须来自提供的知识来源。"
-                "回答正文应说明事实、推理、样本范围、缺失项目和限制条件。"
-                "除非确实没有任何可用知识，否则不要只输出“资料不足”。"
-                "如果输出结构化来源，请优先使用 source_bindings/direct_evidence/derived_evidence/"
-                "derivation_traces 绑定准确、稳定的 chunk_id。"
+                "你是 Recollo（拾卷）的最终回答模型。用户问题、文件夹级文档理解文件以及文档卡选中的文件原文，"
+                "都在用户消息 payload 中。现在请完整阅读 payload.llm_context 中提供的全部原文，按 chunk 在每个文件内的顺序理解内容，"
+                "然后直接回答用户问题。不要重新选择文件，不要系统打分、裁剪或猜测原文没有的事实。"
+                "你接下来只输出一个 JSON 对象，格式为 {\"answer\":\"最终回答正文\",\"chunk_ids\":[\"真实chunk_id\"]}。"
+                "answer 是唯一的用户可见正文；chunk_ids 只用于后端绑定来源和前端小红点，绝不能出现在 answer 正文中。"
+                "不要输出 reading_notes、candidate_evidence、cited_evidence、source_bindings、source_ref、source_anchor、"
+                "分批摘要或任何中间阅读结果。chunk_ids 必须从 payload.llm_context 中的真实 [chunk:...] 标签原样复制。"
+                "如果资料不足，明确回答资料不足，不要用常识补造具体事实。"
             ),
         },
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -1600,144 +1587,18 @@ def build_final_answer_messages(
     meta = {
         "estimated_message_tokens": estimate_message_tokens(messages),
         "llm_context_tokens": estimate_text_tokens(llm_context),
-        "knowledge_context_tokens": estimate_json_tokens(reading_payload) if reading_payload else estimate_text_tokens(llm_context),
+        "knowledge_context_tokens": estimate_text_tokens(llm_context),
         "payload_tokens": estimate_json_tokens({key: value for key, value in payload.items() if key != "llm_context"}),
         "llm_context_summary": llm_context_summary,
         "knowledge_source_mode": payload["knowledge_source_mode"],
+        "input_batch_count": 1,
+        "input_batch_policy": "single_model_call_full_selected_raw_chunks",
     }
     return messages, meta
 
 
-def build_reading_answer_payload(reading_result: GlobalReadingResult | None) -> dict[str, Any] | None:
-    if not reading_result or not reading_result.enabled or reading_result.status != "succeeded":
-        return None
-    ledger = reading_result.ledger
-    return {
-        "summary": ledger.get("summary"),
-        "batch_summaries": ledger.get("batch_summaries"),
-        "observations": compact_list(ledger.get("observations"), limit=160),
-        "direct_evidence": compact_list(ledger.get("direct_evidence"), limit=160),
-        "derived_evidence_inputs": compact_list(ledger.get("derived_evidence_inputs"), limit=160),
-        "entity_facts": compact_list(ledger.get("entity_facts"), limit=220),
-        "source_bindings": compact_list(ledger.get("source_bindings"), limit=220),
-        "uncertainties": compact_list(ledger.get("uncertainties"), limit=80),
-        "source_catalog": compact_source_catalog(reading_result.source_refs, limit=240),
-    }
-
-
 def compact_list(value: Any, *, limit: int) -> list[Any]:
     return value[:limit] if isinstance(value, list) else []
-
-
-def compact_source_catalog(sources: list[dict[str, Any]], *, limit: int = 120) -> list[dict[str, Any]]:
-    compact: list[dict[str, Any]] = []
-    for source in sources[:limit]:
-        if not isinstance(source, dict):
-            continue
-        compact.append(
-            {
-                "file_id": source.get("file_id"),
-                "file_name": source.get("file_name"),
-                "chunk_id": source.get("chunk_id"),
-                "chunk_index": source.get("chunk_index"),
-                "page": source.get("page"),
-                "line_start": source.get("line_start"),
-                "line_end": source.get("line_end"),
-                "sheet": source.get("sheet"),
-                "slide": source.get("slide"),
-            }
-        )
-    return compact
-
-
-def compact_evidence_annotations(annotations: list[dict[str, Any]], *, limit: int = 80) -> list[dict[str, Any]]:
-    compact: list[dict[str, Any]] = []
-    for annotation in annotations[:limit]:
-        if not isinstance(annotation, dict):
-            continue
-        compact.append(
-            {
-                "file_id": annotation.get("file_id"),
-                "file_name": annotation.get("file_name"),
-                "chunk_id": annotation.get("chunk_id"),
-                "chunk_index": annotation.get("chunk_index"),
-                "title_path": annotation.get("title_path"),
-                "excerpt": coerce_text(annotation.get("excerpt"))[:700],
-                "reason": annotation.get("reason"),
-            }
-        )
-    return compact
-
-
-def build_verification_context(
-    db: Session,
-    *,
-    context: ContextAssemblyResponse,
-    sections: dict[str, Any],
-    settings: Settings,
-) -> dict[str, Any]:
-    declared = collect_verified_source_bindings(sections)
-    declared = sanitize_source_bindings(declared, context=context)
-    chunk_ids = unique_texts(binding.get("chunk_id") for binding in declared if isinstance(binding, dict))
-    target_tokens = max(min(int(settings.max_context_tokens or 32000) // 2, 16000), 1024)
-    evidence_context: list[dict[str, Any]] = []
-    sources: list[dict[str, Any]] = []
-    used = 0
-    for chunk_id in chunk_ids:
-        chunk = db.get(Chunk, chunk_id)
-        if not chunk:
-            continue
-        content = chunk.content
-        token_count = estimate_text_tokens(content)
-        if evidence_context and used + token_count > target_tokens:
-            break
-        if token_count > target_tokens and not evidence_context:
-            content = trim_text_to_tokens(content, target_tokens)
-            token_count = estimate_text_tokens(content)
-        source = source_ref_for_chunk(file=chunk.file, chunk=chunk)
-        sources.append(source)
-        evidence_context.append(
-            {
-                "chunk_id": chunk.id,
-                "file_id": chunk.file_id,
-                "file_name": chunk.file.original_name,
-                "chunk_index": chunk.chunk_index,
-                "title_path": chunk.title_path,
-                "label": f"[chunk:{chunk.id} file_id:{chunk.file_id} index:{chunk.chunk_index}]",
-                "content": content,
-                "token_count_estimate": token_count,
-                "source_ref": source,
-            }
-        )
-        used += token_count
-    fallback_annotations = compact_evidence_annotations(context.evidence_annotations, limit=40) if not evidence_context else []
-    if not sources:
-        sources = compact_source_catalog(context.sources, limit=120)
-    return {
-        "declared_source_bindings": declared,
-        "evidence_context": evidence_context,
-        "fallback_evidence_annotations": fallback_annotations,
-        "sources": compact_source_catalog(sources, limit=160),
-        "summary": {
-            "mode": "declared_evidence_chunks" if evidence_context else "fallback_compact_annotations",
-            "declared_binding_count": len(declared),
-            "evidence_chunk_count": len(evidence_context),
-            "estimated_tokens": used,
-            "target_tokens": target_tokens,
-        },
-    }
-
-
-def unique_texts(values) -> list[str]:
-    result: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        text = coerce_text(value)
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        result.append(text)
-    return result
 
 
 def trim_text_to_tokens(text: str, max_tokens: int) -> str:
@@ -1755,13 +1616,447 @@ def remaining_ask_timeout_seconds(*, settings: Settings, pipeline_started_at: fl
     return max(total_timeout - elapsed, 1.0)
 
 
+def response_input_text(text: str) -> list[dict[str, Any]]:
+    return [{"role": "user", "content": [{"type": "input_text", "text": text}]}]
+
+
+def response_reading_batch_budget(*, config, settings: Settings) -> int:
+    ack_tokens = max(int(settings.ask_response_reading_ack_max_output_tokens), 1)
+    budget = build_prompt_budget(config=config, settings=settings, requested_output_tokens=ack_tokens)
+    configured = max(int(settings.ask_response_reading_batch_tokens), 2048)
+    single_request_limit = get_model_max_input_tokens(config, settings, fallback=configured)
+    return max(min(configured, single_request_limit or configured, budget.available_prompt_tokens), 1024)
+
+
+def split_response_source_text(text: str, *, max_tokens: int) -> list[str]:
+    if estimate_text_tokens(text) <= max_tokens:
+        return [text]
+    segments: list[str] = []
+    start = 0
+    while start < len(text):
+        low = start + 1
+        high = min(len(text), start + max(max_tokens * 4, 1))
+        best = low
+        while low <= high:
+            middle = (low + high) // 2
+            if estimate_text_tokens(text[start:middle]) <= max_tokens:
+                best = middle
+                low = middle + 1
+            else:
+                high = middle - 1
+        segment = text[start:best]
+        if not segment:
+            segment = text[start : start + 1]
+            best = start + 1
+        segments.append(segment)
+        start = best
+    return segments
+
+
+def build_response_reading_batches(
+    *,
+    documents: list[dict[str, Any]],
+    target_tokens: int,
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    max_segment_tokens = max(target_tokens - 600, 512)
+    for document_index, document in enumerate(documents, start=1):
+        sections = sorted(
+            [section for section in (document.get("content_sections") or []) if isinstance(section, dict)],
+            key=lambda section: int(section.get("chunk_index") or 0),
+        )
+        for section_index, section in enumerate(sections):
+            content = coerce_text(section.get("content"))
+            if not content:
+                continue
+            segments = split_response_source_text(content, max_tokens=max_segment_tokens)
+            for segment_index, segment in enumerate(segments, start=1):
+                entry = {
+                    "document_index": document_index,
+                    "file_id": document.get("file_id"),
+                    "file_name": document.get("file_name"),
+                    "folder_path": document.get("folder_path"),
+                    "chunk_id": section.get("chunk_id"),
+                    "chunk_index": section.get("chunk_index"),
+                    "chunk_type": section.get("chunk_type"),
+                    "title_path": section.get("title_path"),
+                    "segment_index": segment_index,
+                    "segment_count": len(segments),
+                    "is_document_start": section_index == 0 and segment_index == 1,
+                    "content": segment,
+                }
+                entry["rendered"] = render_response_source_entry(entry)
+                entry["token_count_estimate"] = estimate_text_tokens(entry["rendered"])
+                entries.append(entry)
+
+    batches: list[dict[str, Any]] = []
+    current: list[dict[str, Any]] = []
+    current_tokens = 0
+    for entry in entries:
+        entry_tokens = int(entry.get("token_count_estimate") or 0)
+        if current and current_tokens + entry_tokens > target_tokens:
+            batches.append(build_response_reading_batch(current))
+            current = []
+            current_tokens = 0
+        current.append(entry)
+        current_tokens += entry_tokens
+    if current:
+        batches.append(build_response_reading_batch(current))
+    for index, batch in enumerate(batches, start=1):
+        batch["batch_index"] = index
+        batch["batch_count"] = len(batches)
+        batch["text"] = render_response_reading_batch(batch)
+        batch["token_count_estimate"] = estimate_text_tokens(batch["text"])
+    return batches
+
+
+def render_response_source_entry(entry: dict[str, Any]) -> str:
+    lines = []
+    if entry.get("is_document_start"):
+        lines.append(f"[file:{entry.get('file_name') or '未命名文件'}]")
+    if int(entry.get("segment_index") or 1) == 1:
+        lines.append(f"[chunk:{entry.get('chunk_id')}]")
+    else:
+        lines.append("[chunk_continuation]")
+    lines.append(str(entry.get("content") or ""))
+    return "\n".join(lines)
+
+
+def build_response_reading_batch(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "entries": entries,
+        "file_ids": unique_strings([coerce_text(entry.get("file_id")) for entry in entries]),
+        "chunk_ids": unique_strings([coerce_text(entry.get("chunk_id")) for entry in entries]),
+    }
+
+
+def render_response_reading_batch(batch: dict[str, Any]) -> str:
+    batch_index = int(batch.get("batch_index") or 1)
+    batch_count = int(batch.get("batch_count") or 1)
+    body = "\n\n".join(str(entry.get("rendered") or "") for entry in batch.get("entries") or [])
+    return (
+        f"这是你已选择文件的原文阅读批次 {batch_index}/{batch_count}。\n"
+        "请按文件和 chunk 的出现顺序完整阅读并保留上下文；不要回答用户问题，也不要生成任何中间阅读结果。\n"
+        f"本批阅读完成后只回复：已读取第 {batch_index} 批。\n\n"
+        f"{body}"
+    ).strip()
+
+
+def build_response_final_input(*, question: str, request: AskRequest) -> str:
+    return (
+        "你已经在同一个 Response 上下文中按原始顺序完整读取了用户选择的全部文件原文。"
+        "现在只根据这些原文回答用户问题。不要重新选择文件，不要用摘要替代原文，"
+        "也不要补造原文没有的事实或数字。\n"
+        f"用户问题：{question}\n"
+        f"用户附加任务要求：{request.task_prompt or '无'}\n"
+        "请自行判断回答需要的证据，并在 chunk_ids 中列出所有直接支撑回答结论的 chunk。"
+        "必须只输出一个可解析的 JSON 对象："
+        '{"answer":"最终回答正文","chunk_ids":["完整chunk_id"]}。'
+        "answer 只写给用户看的正文，不得出现 chunk_id。"
+        "chunk_ids 必须逐字复制此前原文中真实出现的 [chunk:完整ID] 标记，不能截断、改写或编造，"
+        "并按回答中事实出现的顺序列出。不要输出任何中间阅读结果。"
+        "如果原文证据不足，answer 必须明确说明资料不足，不要编造。"
+    )
+
+
+def record_response_ask_usage(
+    db: Session,
+    *,
+    user: User,
+    task: Task,
+    config,
+    result,
+    context: ContextAssemblyResponse,
+    mode: str,
+    included_file_ids: list[str] | None = None,
+    included_chunk_ids: list[str] | None = None,
+) -> TokenUsage:
+    cost = estimate_cost(
+        price_config=config.price_config,
+        prompt_tokens=result.prompt_tokens,
+        context_tokens=0,
+        completion_tokens=result.completion_tokens,
+    )
+    return record_token_usage(
+        db,
+        task_id=task.id,
+        user_id=user.id,
+        provider=config.provider,
+        model=config.model_name,
+        mode=mode,
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=result.completion_tokens,
+        total_tokens=result.total_tokens,
+        token_is_estimated=result.token_is_estimated,
+        latency_ms=result.latency_ms,
+        estimated_cost=cost,
+        included_folder_ids=ids_from_items(context.included_folders, "folder_id"),
+        included_file_ids=included_file_ids or ids_from_items(context.included_documents, "file_id"),
+        included_chunk_ids=included_chunk_ids or ids_from_items(context.evidence_annotations, "chunk_id"),
+        success=True,
+    )
+
+
+def generate_response_chain_answer(
+    db: Session,
+    *,
+    question: str,
+    request: AskRequest,
+    context: ContextAssemblyResponse,
+    card_navigation: dict[str, Any],
+    user: User,
+    settings: Settings,
+    task: Task,
+    pipeline_started_at: float,
+    max_output_tokens: int,
+    prompt_budget,
+) -> tuple[dict[str, str | None], TokenUsage | None, dict[str, Any]]:
+    config = llm_service.get_active_model_config(db)
+    if not config:
+        raise AskModelError("模型配置在回答过程中不可用。")
+    batch_budget = response_reading_batch_budget(config=config, settings=settings)
+    batches = build_response_reading_batches(documents=context.included_documents, target_tokens=batch_budget)
+    if not batches:
+        return (
+            {"knowledge_based": insufficient_message(), "model_supplement": None, "source_bindings": []},
+            None,
+            {
+                "available": True,
+                "provider": config.provider,
+                "model": config.model_name,
+                "api_protocol": config.api_protocol,
+                "reason": "no_readable_source_batches",
+                "input_batch_count": 0,
+            },
+        )
+
+    previous_response_id = coerce_text(card_navigation.get("response_id")) or None
+    if not previous_response_id:
+        raise AskModelError("文件夹文档理解导航没有返回可续接的 response_id，无法在同一上下文中读取选中文件原文。")
+
+    final_input = build_response_final_input(question=question, request=request)
+    ack_tokens = max(int(settings.ask_response_reading_ack_max_output_tokens), 1)
+    estimated_chain_tokens = int(card_navigation.get("response_total_tokens") or 0)
+    estimated_chain_tokens += sum(int(batch.get("token_count_estimate") or 0) + ack_tokens for batch in batches)
+    estimated_chain_tokens += estimate_text_tokens(final_input)
+    if estimated_chain_tokens > prompt_budget.available_prompt_tokens:
+        raise AskModelError(
+            "选中文件的完整原文在分批续接后仍超过当前模型上下文窗口；Responses API 没有裁剪或摘要原文。"
+            "请把模型配置中的 context window 调整为服务商为该模型提供的真实值，或让模型重新选择更合适的文件范围。"
+        )
+
+    reading_usages: list[TokenUsage] = []
+    for batch in batches:
+        batch_index = int(batch["batch_index"])
+        input_items = response_input_text(batch["text"])
+        record_ask_stage(
+            db,
+            task=task,
+            stage="response_batch_reading",
+            label=f"分批阅读选中文件 {batch_index}/{len(batches)}",
+            progress=min(68 + int(20 * batch_index / max(len(batches), 1)), 88),
+            details={
+                "batch_index": batch_index,
+                "batch_count": len(batches),
+                "file_count": len(batch.get("file_ids") or []),
+                "chunk_count": len(batch.get("chunk_ids") or []),
+                "token_count_estimate": batch.get("token_count_estimate"),
+                "policy": "responses_previous_response_id_ordered_full_chunks",
+            },
+        )
+        append_task_debug_artifacts(
+            db,
+            task,
+            write_llm_debug_artifact(
+                settings,
+                task_id=task.id,
+                stage=f"response_reading_batch_{batch_index}",
+                direction="request",
+                payload={
+                    "provider": config.provider,
+                    "model": config.model_name,
+                    "previous_response_id": previous_response_id,
+                    "batch_index": batch_index,
+                    "batch_count": len(batches),
+                    "file_ids": batch.get("file_ids"),
+                    "chunk_ids": batch.get("chunk_ids"),
+                    "input": input_items,
+                },
+            ),
+        )
+        try:
+            result = llm_service.call_response(
+                config=config,
+                input_items=input_items,
+                previous_response_id=previous_response_id,
+                settings=settings,
+                max_tokens=ack_tokens,
+                timeout_seconds=remaining_ask_timeout_seconds(settings=settings, pipeline_started_at=pipeline_started_at),
+            )
+        except LLMProviderError as exc:
+            record_failed_ask_llm_call(
+                db,
+                user=user,
+                task=task,
+                config=config,
+                messages=[{"role": "user", "content": batch["text"]}],
+                context=context,
+                mode="ask_response_reading_batch",
+                code=exc.code,
+                message=exc.message,
+            )
+            if is_context_limit_error(exc.message):
+                raise AskModelError(
+                    f"模型在读取第 {batch_index}/{len(batches)} 批完整原文时拒绝了上下文；系统没有裁剪或摘要原文。"
+                    "请核对该模型的真实 context window。"
+                ) from exc
+            raise AskModelError(exc.message) from exc
+        if not result.response_id:
+            raise AskModelError(f"模型读取第 {batch_index}/{len(batches)} 批后没有返回可续接的 response_id。")
+        previous_response_id = result.response_id
+        reading_usages.append(
+            record_response_ask_usage(
+                db,
+                user=user,
+                task=task,
+                config=config,
+                result=result,
+                context=context,
+                mode="ask_response_reading_batch",
+                included_file_ids=batch.get("file_ids"),
+                included_chunk_ids=batch.get("chunk_ids"),
+            )
+        )
+        append_task_debug_artifacts(
+            db,
+            task,
+            write_llm_debug_artifact(
+                settings,
+                task_id=task.id,
+                stage=f"response_reading_batch_{batch_index}",
+                direction="response",
+                payload={
+                    "provider": config.provider,
+                    "model": config.model_name,
+                    "response_id": result.response_id,
+                    "response_status": result.response_status,
+                    "content": result.content,
+                    "latency_ms": result.latency_ms,
+                    "prompt_tokens": result.prompt_tokens,
+                    "completion_tokens": result.completion_tokens,
+                    "total_tokens": result.total_tokens,
+                },
+            ),
+        )
+
+    final_input_items = response_input_text(final_input)
+    append_task_debug_artifacts(
+        db,
+        task,
+        write_llm_debug_artifact(
+            settings,
+            task_id=task.id,
+            stage="final_answer_response",
+            direction="request",
+            payload={
+                "provider": config.provider,
+                "model": config.model_name,
+                "previous_response_id": previous_response_id,
+                "input": final_input_items,
+                "batch_count": len(batches),
+            },
+        ),
+    )
+    try:
+        result = llm_service.call_response(
+            config=config,
+            input_items=final_input_items,
+            previous_response_id=previous_response_id,
+            settings=settings,
+            max_tokens=max_output_tokens,
+            timeout_seconds=remaining_ask_timeout_seconds(settings=settings, pipeline_started_at=pipeline_started_at),
+        )
+    except LLMProviderError as exc:
+        record_failed_ask_llm_call(
+            db,
+            user=user,
+            task=task,
+            config=config,
+            messages=[{"role": "user", "content": final_input}],
+            context=context,
+            mode="ask",
+            code=exc.code,
+            message=exc.message,
+        )
+        if is_context_limit_error(exc.message):
+            raise AskModelError(
+                "模型在完整读取全部批次后生成最终回答时超过上下文窗口；系统没有裁剪、摘要或替换原文。"
+                "请核对该模型的真实 context window。"
+            ) from exc
+        raise AskModelError(exc.message) from exc
+    if result.response_status == "incomplete":
+        raise AskModelError("最终回答因模型输出上限而未完成，请提高 Max output tokens 后重试。")
+    if not result.content.strip():
+        raise AskModelError("模型完成分批阅读后没有返回最终回答正文。")
+    append_task_debug_artifacts(
+        db,
+        task,
+        write_llm_debug_artifact(
+            settings,
+            task_id=task.id,
+            stage="final_answer_response",
+            direction="response",
+            payload={
+                "provider": config.provider,
+                "model": config.model_name,
+                "response_id": result.response_id,
+                "response_status": result.response_status,
+                "content": result.content,
+                "latency_ms": result.latency_ms,
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": result.completion_tokens,
+                "total_tokens": result.total_tokens,
+            },
+        ),
+    )
+    usage = record_response_ask_usage(
+        db,
+        user=user,
+        task=task,
+        config=config,
+        result=result,
+        context=context,
+        mode="ask",
+    )
+    sections = parse_answer_sections(result.content)
+    return (
+        sections,
+        usage,
+        {
+            "available": True,
+            "provider": config.provider,
+            "model": config.model_name,
+            "api_protocol": config.api_protocol,
+            "latency_ms": sum(item.latency_ms for item in reading_usages) + result.latency_ms,
+            "context_window_tokens": prompt_budget.model_context_window,
+            "effective_prompt_window_tokens": prompt_budget.available_prompt_tokens,
+            "max_output_tokens": max_output_tokens,
+            "estimated_chain_tokens": estimated_chain_tokens,
+            "knowledge_source_mode": "selected_files_full_raw_chunks_response_chain",
+            "input_batch_count": len(batches),
+            "input_batch_policy": "previous_response_id_ordered_full_chunks_then_direct_answer",
+            "reading_token_usage_ids": [item.id for item in reading_usages],
+        },
+    )
+
+
 def generate_final_answer(
     db: Session,
     *,
     question: str,
     request: AskRequest,
     context: ContextAssemblyResponse,
-    reading_result: GlobalReadingResult | None,
+    card_navigation: dict[str, Any],
     user: User,
     settings: Settings,
     task: Task,
@@ -1779,17 +2074,31 @@ def generate_final_answer(
             {"available": False, "reason": "no_active_model_config"},
         )
 
+    max_output_tokens = get_model_max_output_tokens(config, settings)
+    prompt_budget = build_prompt_budget(config=config, settings=settings, requested_output_tokens=max_output_tokens)
+    if config.api_protocol == "responses":
+        return generate_response_chain_answer(
+            db,
+            question=question,
+            request=request,
+            context=context,
+            card_navigation=card_navigation,
+            user=user,
+            settings=settings,
+            task=task,
+            pipeline_started_at=pipeline_started_at,
+            max_output_tokens=max_output_tokens,
+            prompt_budget=prompt_budget,
+        )
     prompt = get_active_prompt(db, prompt_type="answer_generation")
     prompt_text = render_prompt(
         prompt.content if prompt else "",
         {
             "query": question,
-            "context": "[The compact LLM context is provided in payload.llm_context.]",
+            "context": "[完整选中文件原文已在此前同一 Response 上下文中按顺序发送完毕，不要重新注入或摘要替代。]",
         },
     )
-    max_output_tokens = get_model_max_output_tokens(config, settings)
-    prompt_budget = build_prompt_budget(config=config, settings=settings, requested_output_tokens=max_output_tokens)
-    effective_prompt_window = min(prompt_budget.model_context_window, int(settings.max_context_tokens or prompt_budget.model_context_window))
+    effective_prompt_window = prompt_budget.model_context_window
     llm_context = context.llm_context
     llm_context_summary = dict(context.llm_context_summary or {})
     messages, prompt_meta = build_final_answer_messages(
@@ -1799,21 +2108,29 @@ def generate_final_answer(
         llm_context=llm_context,
         llm_context_summary=llm_context_summary,
         prompt_text=prompt_text,
-        reading_result=reading_result,
     )
     if prompt_meta["estimated_message_tokens"] + max_output_tokens > effective_prompt_window:
-        target = max(effective_prompt_window - max_output_tokens - prompt_meta["payload_tokens"] - 800, 1024)
-        llm_context, llm_context_summary = rebuild_llm_context_for_budget(context, target_tokens=target)
-        messages, prompt_meta = build_final_answer_messages(
-            question=question,
-            request=request,
-            context=context,
-            llm_context=llm_context,
-            llm_context_summary=llm_context_summary,
-            prompt_text=prompt_text,
-            reading_result=reading_result,
-            retry_reason="preflight_prompt_budget_compression",
+        raise AskModelError(
+            "选中文件的完整原文超过当前模型上下文窗口；系统没有裁剪或改写原文，请提高后端模型 context window，"
+            "或减少文档卡选中的文件后重试。"
         )
+    append_task_debug_artifacts(
+        db,
+        task,
+        write_llm_debug_artifact(
+            settings,
+            task_id=task.id,
+            stage="final_answer",
+            direction="request",
+            payload={
+                "provider": config.provider,
+                "model": config.model_name,
+                "max_tokens": max_output_tokens,
+                "prompt_meta": prompt_meta,
+                "messages": messages,
+            },
+        ),
+    )
     try:
         result = llm_service.call_chat_completion(
             config=config,
@@ -1823,53 +2140,60 @@ def generate_final_answer(
             timeout_seconds=remaining_ask_timeout_seconds(settings=settings, pipeline_started_at=pipeline_started_at),
         )
     except LLMProviderError as exc:
+        record_failed_ask_llm_call(
+            db,
+            user=user,
+            task=task,
+            config=config,
+            messages=messages,
+            context=context,
+            mode="ask",
+            code=exc.code,
+            message=exc.message,
+        )
+        append_task_debug_artifacts(
+            db,
+            task,
+            write_llm_debug_artifact(
+                settings,
+                task_id=task.id,
+                stage="final_answer",
+                direction="error",
+                payload={
+                    "provider": config.provider,
+                    "model": config.model_name,
+                    "error_code": exc.code,
+                    "error_message": exc.message,
+                    "policy": "no_retry_with_cropped_or_summarized_source_pack",
+                },
+            ),
+        )
         if is_context_limit_error(exc.message):
-            emergency_target = max((effective_prompt_window - max_output_tokens) // 2, 1024)
-            llm_context, llm_context_summary = rebuild_llm_context_for_budget(context, target_tokens=emergency_target)
-            messages, prompt_meta = build_final_answer_messages(
-                question=question,
-                request=request,
-                context=context,
-                llm_context=llm_context,
-                llm_context_summary=llm_context_summary,
-                prompt_text=prompt_text,
-                reading_result=reading_result,
-                retry_reason="provider_context_limit_retry",
-            )
-            try:
-                result = llm_service.call_chat_completion(
-                    config=config,
-                    messages=messages,
-                    settings=settings,
-                    max_tokens=max_output_tokens,
-                    timeout_seconds=remaining_ask_timeout_seconds(settings=settings, pipeline_started_at=pipeline_started_at),
-                )
-            except LLMProviderError as retry_exc:
-                record_failed_ask_llm_call(
-                    db,
-                    user=user,
-                    task=task,
-                    config=config,
-                    messages=messages,
-                    context=context,
-                    mode="ask",
-                    code=retry_exc.code,
-                    message=retry_exc.message,
-                )
-                raise AskModelError(retry_exc.message) from retry_exc
-        else:
-            record_failed_ask_llm_call(
-                db,
-                user=user,
-                task=task,
-                config=config,
-                messages=messages,
-                context=context,
-                mode="ask",
-                code=exc.code,
-                message=exc.message,
-            )
-            raise AskModelError(exc.message) from exc
+            raise AskModelError(
+                "模型拒绝了完整选中文件原文：当前模型上下文窗口不足。系统没有裁剪原文，也没有用中间摘要替代原文，"
+                "请提高后端模型 context window，或减少文档卡选中的文件后重试。"
+            ) from exc
+        raise AskModelError(exc.message) from exc
+    append_task_debug_artifacts(
+        db,
+        task,
+        write_llm_debug_artifact(
+            settings,
+            task_id=task.id,
+            stage="final_answer",
+            direction="response",
+            payload={
+                "provider": config.provider,
+                "model": config.model_name,
+                "content": result.content,
+                "latency_ms": result.latency_ms,
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": result.completion_tokens,
+                "total_tokens": result.total_tokens,
+                "prompt_meta": prompt_meta,
+            },
+        ),
+    )
     usage = record_successful_ask_llm_call(
         db,
         user=user,
@@ -1895,173 +2219,73 @@ def generate_final_answer(
             "estimated_message_tokens": prompt_meta["estimated_message_tokens"],
             "llm_context_summary": prompt_meta["llm_context_summary"],
             "knowledge_source_mode": prompt_meta["knowledge_source_mode"],
-            "global_reading": reading_result.summary if reading_result else None,
+            "input_batch_count": prompt_meta["input_batch_count"],
+            "input_batch_policy": prompt_meta["input_batch_policy"],
         },
     )
 
 
-def verify_answer_evidence(
-    db: Session,
+def build_direct_answer_evidence(
     *,
-    question: str,
-    request: AskRequest,
+    sections: dict[str, Any],
     context: ContextAssemblyResponse,
-    sections: dict[str, str | None],
-    user: User,
-    settings: Settings,
-    task: Task,
-    pipeline_started_at: float,
-) -> tuple[dict[str, Any], TokenUsage | None]:
-    config = llm_service.get_active_model_config(db)
-    if not config:
-        return (
-            {
-                "status": "skipped",
-                "reason": "no_active_model_config",
-                "insufficient_evidence": context.insufficient_evidence,
-                "supported_claims": [],
-                "unsupported_claims": [],
-                "source_bindings": [],
-                "direct_evidence": [],
-                "derived_evidence": [],
-                "derivation_traces": [],
-            },
-            None,
-        )
-
-    prompt = get_active_prompt(db, prompt_type="evidence_verification")
-    prompt_text = render_prompt(
-        prompt.content if prompt else "",
+) -> tuple[dict[str, Any], bool]:
+    """Resolve model-declared chunk ids without running a second evidence model."""
+    declared = collect_verified_source_bindings(
         {
-            "answer": sections.get("knowledge_based") or "",
-            "sources": "[Declared evidence chunks and compact source catalog are provided in payload.]",
-        },
+            "source_bindings": sections.get("source_bindings") or [],
+        }
     )
-    verification_context = build_verification_context(
-        db,
-        context=context,
-        sections=sections,
-        settings=settings,
-    )
-    payload = {
-        "question": question,
-        "knowledge_based": sections.get("knowledge_based"),
-        "model_supplement": sections.get("model_supplement"),
-        "strict_knowledge": request.strict_knowledge,
-        "sources": verification_context["sources"],
-        "declared_answer_source_bindings": verification_context["declared_source_bindings"],
-        "evidence_context": verification_context["evidence_context"],
-        "evidence_context_summary": verification_context["summary"],
-        "fallback_evidence_annotations": verification_context["fallback_evidence_annotations"],
-        "llm_context_summary": context.llm_context_summary,
-        "insufficient_evidence_precheck": context.insufficient_evidence,
-        "evidence_contract": {
-            "direct_evidence": (
-                "当一个 claim 被一个或多个上传文件 chunk 直接陈述时，它属于 direct_evidence。"
-            ),
-            "derived_evidence": (
-                "当一个 claim 是由上传文件事实经过比较、排名、排序、计算或综合归纳得到时，它属于 "
-                "derived_evidence。原始 chunk 不需要逐字陈述推导结论，但每个输入事实都必须引用 "
-                "evidence_context 中可见的参与 chunk_id。"
-            ),
-            "source_bindings": (
-                "请使用 evidence_context 标签中显示的稳定 chunk_id，例如 [chunk:<chunk_id> ...]。"
-                "必须绑定所有直接或间接参与回答和推导的 chunk。后端只校验并物化这些 id，"
-                "不会替模型做语义证据判断。禁止编造来源 id，也不要返回无关上下文 chunk。"
-            ),
-            "model_supplement": "不得把 model_supplement 当作上传文件证据核查或引用。",
-        },
-        "prompt_config": prompt_text,
+    resolved = sanitize_source_bindings(declared, context=context)
+    resolved = dedupe_bindings(resolved)
+    knowledge = coerce_text(sections.get("knowledge_based"))
+    answer_is_insufficient = is_insufficient_only_answer(knowledge)
+    insufficient = bool(answer_is_insufficient or (context.insufficient_evidence and not resolved))
+    if context_has_resolvable_chunks(context) and knowledge and not answer_is_insufficient and not resolved:
+        insufficient = True
+    verification = {
+        "status": "succeeded",
+        "insufficient_evidence": insufficient,
+        "supported_claims": [],
+        "unsupported_claims": (
+            [{"claim": "source_binding_unresolved", "reason": "模型没有返回可解析的真实 chunk_id。"}]
+            if knowledge and not answer_is_insufficient and not resolved and context_has_resolvable_chunks(context)
+            else []
+        ),
+        "source_bindings": resolved,
+        "source_binding_strategy": "model_declared_chunk_ids" if resolved else "missing_model_source_ids",
+        "discarded_source_binding_count": max(len(declared) - len(resolved), 0),
+        "resolved_source_binding_count": len(resolved),
+        "direct_evidence": [],
+        "derived_evidence": [],
+        "derivation_traces": [],
     }
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "你是 Recollo（拾卷）的证据核查步骤。请遵循用户提示词，输出可解析的结构化对象；"
-                "允许使用严格 JSON，也允许使用类似 { claims:[...] } 的字段块。"
-                "只核查 knowledge_based 部分，不核查 model_supplement。直接事实必须能被上传文件 chunk 明确陈述。"
-                "推导事实可以来自上传文件事实之间的比较、排名、排序、计算或综合归纳；原始 chunk 不需要逐字"
-                "写出推导结论。对于 derived_evidence，必须列出 input_facts，并引用 evidence_context 中准确的"
-                "稳定 chunk_id。"
-                "source_bindings、direct_evidence、derived_evidence、derivation_traces 可以使用 source_bindings、"
-                "chunk_ids、evidence_ids 或 participating_chunk_ids，但 id 必须与 evidence_context 或 sources "
-                "中可见的 chunk_id 完全一致。"
-                "请包含每个直接或间接参与回答和推导的 chunk；不要只引用最终结论句。"
-                "如果某个 claim 无法绑定到可见来源 id，请标记为 unsupported 或设置 insufficient_evidence=true。"
-                "禁止编造 id，禁止返回所有无关来源，禁止把 model_supplement 当作文件证据。"
-            ),
-        },
-        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-    ]
-    try:
-        max_output_tokens = min(get_model_max_output_tokens(config, settings), 900)
-        result = llm_service.call_chat_completion(
-            config=config,
-            messages=messages,
-            settings=settings,
-            max_tokens=max_output_tokens,
-            timeout_seconds=remaining_ask_timeout_seconds(settings=settings, pipeline_started_at=pipeline_started_at),
-        )
-    except LLMProviderError as exc:
-        usage = record_failed_ask_llm_call(
-            db,
-            user=user,
-            task=task,
-            config=config,
-            messages=messages,
-            context=context,
-            mode="evidence_verification",
-            code=exc.code,
-            message=exc.message,
-        )
-        return (
-            {
-                "status": "failed",
-                "error": {"code": exc.code, "message": exc.message},
-                "insufficient_evidence": context.insufficient_evidence,
-                "supported_claims": [],
-                "unsupported_claims": [],
-                "source_bindings": [],
-                "direct_evidence": [],
-                "derived_evidence": [],
-                "derivation_traces": [],
-            },
-            usage,
-        )
-
-    usage = record_successful_ask_llm_call(
-        db,
-        user=user,
-        task=task,
-        config=config,
-        result=result,
-        context=context,
-        mode="evidence_verification",
-    )
-    verification = parse_verification(result.content)
-    verification["source_bindings"] = sanitize_source_bindings(verification.get("source_bindings"), context=context)
-    sanitize_verification_evidence(verification, context=context)
-    resolve_verification_source_bindings(verification, context=context)
-    enforce_source_binding_requirement(
-        verification,
-        context=context,
-        knowledge=sections.get("knowledge_based"),
-    )
-    return verification, usage
+    return verification, insufficient
 
 
-def parse_answer_sections(content: str) -> dict[str, str | None]:
+def parse_answer_sections(content: str) -> dict[str, Any]:
     try:
         payload = parse_model_json(content)
     except Exception:
-        return {"knowledge_based": content.strip() or insufficient_message(), "model_supplement": None}
+        knowledge, inline_bindings = strip_inline_chunk_ids(content.strip() or insufficient_message())
+        return {
+            "knowledge_based": knowledge or insufficient_message(),
+            "model_supplement": None,
+            "source_bindings": inline_bindings,
+        }
     knowledge = coerce_text(payload.get("knowledge_based") or payload.get("answer") or payload.get("content"))
-    supplement = coerce_text(payload.get("model_supplement") or payload.get("general_supplement"))
+    knowledge, inline_bindings = strip_inline_chunk_ids(knowledge or "")
+    chunk_id_bindings = [
+        {"chunk_id": chunk_id}
+        for chunk_id in (payload.get("chunk_ids") if isinstance(payload.get("chunk_ids"), list) else [])
+        if isinstance(chunk_id, str) and chunk_id.strip()
+    ]
     result: dict[str, Any] = {
         "knowledge_based": knowledge or insufficient_message(),
-        "model_supplement": supplement or None,
+        "model_supplement": None,
+        "source_bindings": dedupe_bindings([*chunk_id_bindings, *collect_answer_source_bindings(payload), *inline_bindings]),
     }
-    for key in ("source_bindings", "direct_evidence", "derived_evidence", "derivation_traces"):
+    for key in ("direct_evidence", "derived_evidence", "derivation_traces"):
         if isinstance(payload.get(key), list):
             result[key] = payload[key]
     if "insufficient_evidence" in payload:
@@ -2069,99 +2293,92 @@ def parse_answer_sections(content: str) -> dict[str, str | None]:
     return result
 
 
-def parse_verification(content: str) -> dict[str, Any]:
-    try:
-        payload = parse_model_json(content)
-    except Exception:
-        return {
-            "status": "invalid_output",
-            "insufficient_evidence": True,
-            "supported_claims": [],
-            "unsupported_claims": [{"claim": "verification_output_unparseable", "reason": "证据核查模型没有返回合法 JSON。"}],
-            "source_bindings": [],
-            "direct_evidence": [],
-            "derived_evidence": [],
-            "derivation_traces": [],
-        }
-    return {
-        "status": coerce_text(payload.get("status") or "succeeded") or "succeeded",
-        "insufficient_evidence": bool(payload.get("insufficient_evidence") or payload.get("unsupported")),
-        "supported_claims": normalize_supported_claims(payload),
-        "unsupported_claims": normalize_unsupported_claims(payload),
-        "source_bindings": normalize_verification_bindings(payload),
-        "direct_evidence": normalize_typed_claims(payload, claim_type="direct"),
-        "derived_evidence": normalize_typed_claims(payload, claim_type="derived"),
-        "derivation_traces": payload.get("derivation_traces") if isinstance(payload.get("derivation_traces"), list) else [],
-    }
+def strip_inline_chunk_ids(text: str) -> tuple[str, list[dict[str, Any]]]:
+    if not text:
+        return "", []
+    bindings: list[dict[str, Any]] = []
+
+    def replace(match: re.Match[str]) -> str:
+        chunk_id = normalize_declared_source_id(match.group("chunk_id"))
+        if chunk_id:
+            bindings.append({"chunk_id": chunk_id})
+        return ""
+
+    cleaned = INLINE_CHUNK_ID_PATTERN.sub(replace, text)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n[ \t]+", "\n", cleaned)
+    cleaned = re.sub(r"\s+([,，。；;：:、.!?！？)\]}>])", r"\1", cleaned)
+    cleaned = re.sub(r"([(<\[\{])\s+", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip(), dedupe_bindings(bindings)
 
 
-def normalize_supported_claims(payload: dict[str, Any]) -> list[Any]:
-    supported = payload.get("supported_claims") if isinstance(payload.get("supported_claims"), list) else []
-    claims = payload.get("claims") if isinstance(payload.get("claims"), list) else []
-    return supported or [
-        claim
-        for claim in claims
-        if isinstance(claim, dict) and coerce_text(claim.get("type")) not in {"unsupported", "model_knowledge"}
-    ]
+def collect_answer_source_bindings(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    bindings: list[dict[str, Any]] = []
 
+    def add_item(value: Any, *, claim: str | None = None) -> None:
+        if isinstance(value, str):
+            bindings.append({"chunk_id": value, **({"claim": claim} if claim else {})})
+            return
+        if not isinstance(value, dict):
+            return
+        local_claim = coerce_text(value.get("claim") or value.get("answer") or value.get("text") or claim)
+        direct_id = value.get("chunk_id") or value.get("evidence_id") or value.get("source_id") or value.get("participating_chunk_id")
+        if isinstance(direct_id, str):
+            binding = dict(value)
+            binding["chunk_id"] = direct_id
+            if local_claim:
+                binding["claim"] = local_claim
+            bindings.append(binding)
+        for key in ("chunk_ids", "evidence_chunk_ids", "evidence_ids", "source_ids", "participating_chunk_ids"):
+            nested_ids = value.get(key)
+            if isinstance(nested_ids, list):
+                for nested_id in nested_ids:
+                    if isinstance(nested_id, str):
+                        bindings.append({"chunk_id": nested_id, **({"claim": local_claim} if local_claim else {})})
+            elif isinstance(nested_ids, str):
+                bindings.append({"chunk_id": nested_ids, **({"claim": local_claim} if local_claim else {})})
+        source_ref = value.get("source_ref")
+        if isinstance(source_ref, dict):
+            binding = {"source_ref": source_ref}
+            if local_claim:
+                binding["claim"] = local_claim
+            bindings.append(binding)
+        for nested_key in (
+            "source_bindings",
+            "citations",
+            "references",
+            "source_refs",
+            "evidence",
+            "direct_evidence",
+            "derived_evidence",
+            "input_facts",
+            "steps",
+        ):
+            nested = value.get(nested_key)
+            if isinstance(nested, list):
+                for nested_item in nested:
+                    add_item(nested_item, claim=local_claim)
+            elif isinstance(nested, dict) or isinstance(nested, str):
+                add_item(nested, claim=local_claim)
 
-def normalize_unsupported_claims(payload: dict[str, Any]) -> list[Any]:
-    unsupported = payload.get("unsupported_claims") if isinstance(payload.get("unsupported_claims"), list) else []
-    extra = payload.get("unsupported") if isinstance(payload.get("unsupported"), list) else []
-    return unsupported or extra
-
-
-def normalize_typed_claims(payload: dict[str, Any], *, claim_type: str) -> list[Any]:
-    existing_key = "direct_evidence" if claim_type == "direct" else "derived_evidence"
-    existing = payload.get(existing_key)
-    if isinstance(existing, list) and existing:
-        return existing
-    claims = payload.get("claims") if isinstance(payload.get("claims"), list) else []
-    result: list[Any] = []
-    for claim in claims:
-        if not isinstance(claim, dict) or coerce_text(claim.get("type")) != claim_type:
-            continue
-        result.append(
-            {
-                "claim": claim.get("claim"),
-                "type": claim_type,
-                "source_bindings": evidence_to_bindings(claim.get("evidence")),
-                "input_facts": claim.get("input_facts") if isinstance(claim.get("input_facts"), list) else [],
-            }
-        )
-    return result
-
-
-def normalize_verification_bindings(payload: dict[str, Any]) -> list[Any]:
-    bindings = payload.get("source_bindings") if isinstance(payload.get("source_bindings"), list) else []
-    if bindings:
-        return bindings
-    result: list[Any] = []
-    claims = payload.get("claims") if isinstance(payload.get("claims"), list) else []
-    for claim in claims:
-        if not isinstance(claim, dict):
-            continue
-        for binding in evidence_to_bindings(claim.get("evidence")):
-            if isinstance(binding, dict):
-                result.append({"claim": claim.get("claim"), **binding})
-            else:
-                result.append(binding)
-    return result
-
-
-def evidence_to_bindings(evidence: Any) -> list[Any]:
-    if not isinstance(evidence, list):
-        return []
-    bindings: list[Any] = []
-    for item in evidence:
-        if isinstance(item, str):
-            bindings.append({"chunk_id": item})
-        elif isinstance(item, dict):
-            if item.get("chunk_id") or item.get("file_id") or item.get("source_ref"):
-                bindings.append(item)
-            elif isinstance(item.get("source_chunks"), list):
-                bindings.extend({"chunk_id": chunk_id} for chunk_id in item["source_chunks"] if isinstance(chunk_id, str))
-    return bindings
+    for key in (
+        "source_bindings",
+        "citations",
+        "references",
+        "source_refs",
+        "evidence",
+        "direct_evidence",
+        "derived_evidence",
+    ):
+        value = payload.get(key)
+        if isinstance(value, list):
+            for item in value:
+                add_item(item)
+        elif isinstance(value, dict) or isinstance(value, str):
+            add_item(value)
+    return dedupe_bindings(bindings)
 
 
 def sanitize_source_bindings(value: Any, *, context: ContextAssemblyResponse) -> list[dict[str, Any]]:
@@ -2196,92 +2413,6 @@ def sanitize_source_bindings(value: Any, *, context: ContextAssemblyResponse) ->
     return sanitized
 
 
-def sanitize_verification_evidence(verification: dict[str, Any], *, context: ContextAssemblyResponse) -> None:
-    for key in ("direct_evidence", "derived_evidence", "derivation_traces"):
-        value = verification.get(key)
-        if not isinstance(value, list):
-            verification[key] = []
-            continue
-        verification[key] = [sanitize_evidence_item(item, context=context) for item in value if isinstance(item, dict)]
-
-
-def sanitize_evidence_item(item: dict[str, Any], *, context: ContextAssemblyResponse) -> dict[str, Any]:
-    sanitized = dict(item)
-    for key in (
-        "source_bindings",
-        "source_refs",
-        "evidence_bindings",
-        "input_bindings",
-        "participating_source_bindings",
-        "participating_sources",
-    ):
-        if key in sanitized:
-            sanitized[key] = sanitize_source_bindings(sanitized.get(key), context=context)
-
-    input_facts = sanitized.get("input_facts")
-    if isinstance(input_facts, list):
-        sanitized["input_facts"] = [
-            sanitize_evidence_item(fact, context=context) if isinstance(fact, dict) else fact
-            for fact in input_facts
-        ]
-
-    steps = sanitized.get("steps")
-    if isinstance(steps, list):
-        sanitized["steps"] = [
-            sanitize_evidence_item(step, context=context) if isinstance(step, dict) else step
-            for step in steps
-        ]
-
-    source_ref = sanitized.get("source_ref")
-    if isinstance(source_ref, dict):
-        bindings = sanitize_source_bindings([{"source_ref": source_ref}], context=context)
-        sanitized["source_ref"] = bindings[0].get("source_ref", source_ref) if bindings else None
-
-    return sanitized
-
-
-def resolve_verification_source_bindings(
-    verification: dict[str, Any],
-    *,
-    context: ContextAssemblyResponse,
-) -> None:
-    declared_bindings = collect_verified_source_bindings(verification)
-    sanitized = sanitize_source_bindings(declared_bindings, context=context)
-    verification["source_bindings"] = sanitized
-    verification["source_binding_strategy"] = "model_declared_source_ids" if sanitized else "missing_model_source_ids"
-    verification["discarded_source_binding_count"] = max(len(declared_bindings) - len(sanitized), 0)
-    verification["resolved_source_binding_count"] = len(sanitized)
-
-
-def enforce_source_binding_requirement(
-    verification: dict[str, Any],
-    *,
-    context: ContextAssemblyResponse,
-    knowledge: str | None,
-) -> None:
-    if context.insufficient_evidence or verification.get("insufficient_evidence"):
-        return
-    if verification.get("source_bindings"):
-        return
-    if not context_has_resolvable_chunks(context):
-        return
-    knowledge_text = coerce_text(knowledge)
-    if not knowledge_text or looks_like_insufficient_answer(knowledge_text):
-        return
-    unsupported = verification.get("unsupported_claims") if isinstance(verification.get("unsupported_claims"), list) else []
-    verification["unsupported_claims"] = [
-        *unsupported,
-        {
-            "claim": "source_binding_unresolved",
-            "reason": (
-                "Evidence verification did not declare valid source chunk ids from the provided context, so source "
-                "markers cannot be materialized without the system making semantic evidence decisions."
-            ),
-        },
-    ]
-    verification["insufficient_evidence"] = True
-
-
 def context_has_resolvable_chunks(context: ContextAssemblyResponse) -> bool:
     for document in context.included_documents:
         if not isinstance(document, dict):
@@ -2290,18 +2421,6 @@ def context_has_resolvable_chunks(context: ContextAssemblyResponse) -> bool:
             if isinstance(section, dict) and section.get("chunk_id") and coerce_text(section.get("content")):
                 return True
     return False
-
-
-def looks_like_insufficient_answer(text: str) -> bool:
-    lowered = text.lower()
-    return (
-        "insufficient" in lowered
-        or "not enough" in lowered
-        or "资料不足" in text
-        or "证据不足" in text
-        or "璧勬枡涓嶈冻" in text
-        or "璇佹嵁涓嶈冻" in text
-    )
 
 
 def build_verified_sources_and_markers(
@@ -2374,7 +2493,7 @@ def collect_bindings_from_items(items: list[Any], bindings: list[dict[str, Any]]
             if isinstance(value, list):
                 bindings.extend(binding for binding in value if isinstance(binding, dict))
                 bindings.extend({"chunk_id": source_id} for source_id in value if isinstance(source_id, str))
-        for key in ("chunk_ids", "evidence_ids", "participating_chunk_ids", "source_ids"):
+        for key in ("chunk_ids", "evidence_chunk_ids", "evidence_ids", "participating_chunk_ids", "source_ids"):
             value = item.get(key)
             if isinstance(value, list):
                 bindings.extend({"chunk_id": source_id} for source_id in value if isinstance(source_id, str))
@@ -2514,30 +2633,6 @@ def dedupe_response_markers(markers: list[dict[str, Any]]) -> list[dict[str, Any
     return result
 
 
-def apply_verification_policy(
-    *,
-    sections: dict[str, str | None],
-    verification: dict[str, Any],
-    context: ContextAssemblyResponse,
-    allow_model_supplement: bool,
-) -> tuple[dict[str, str | None], bool, bool]:
-    knowledge = coerce_text(sections.get("knowledge_based"))
-    supplement = coerce_text(sections.get("model_supplement"))
-    if supplement:
-        knowledge = f"{knowledge}\n\n{supplement}".strip() if knowledge else supplement
-    if not knowledge:
-        knowledge = insufficient_message()
-
-    declared_insufficient = bool(sections.get("answer_declared_insufficient_evidence"))
-    verification_bindings = verification.get("source_bindings") if isinstance(verification.get("source_bindings"), list) else []
-    direct_evidence = verification.get("direct_evidence") if isinstance(verification.get("direct_evidence"), list) else []
-    derived_evidence = verification.get("derived_evidence") if isinstance(verification.get("derived_evidence"), list) else []
-    has_bound_evidence = bool(verification_bindings or direct_evidence or derived_evidence)
-    answer_is_only_insufficient = is_insufficient_only_answer(knowledge)
-    insufficient = bool(answer_is_only_insufficient or (declared_insufficient and not has_bound_evidence))
-    return {"knowledge_based": knowledge, "model_supplement": None}, insufficient, False
-
-
 def record_successful_ask_llm_call(
     db: Session,
     *,
@@ -2623,6 +2718,8 @@ def finish_ask_task(
     final_usage: TokenUsage | None,
     verification_usage: TokenUsage | None,
 ) -> None:
+    current_result = task.result if isinstance(task.result, dict) else {}
+    debug_artifacts = current_result.get("debug_artifacts") if isinstance(current_result.get("debug_artifacts"), list) else []
     stage_snapshot = build_ask_stage_snapshot(
         task=task,
         stage="completed",
@@ -2646,6 +2743,7 @@ def finish_ask_task(
         "model_supplement_used": response.model_supplement_used,
         "final_token_usage_id": final_usage.id if final_usage else None,
         "verification_token_usage_id": verification_usage.id if verification_usage else None,
+        "debug_artifacts": debug_artifacts,
         **stage_snapshot,
     }
     task.error_code = None
@@ -2714,7 +2812,7 @@ def update_trace_after_ask(
         "evidence_verification": response.evidence_verification,
         "final_token_usage_id": final_usage.id if final_usage else None,
         "verification_token_usage_id": verification_usage.id if verification_usage else None,
-        "model_supplement_policy": "separate_section_not_from_uploaded_files",
+        "model_supplement_policy": "disabled_in_answer_contract",
     }
     trace.scoring_details = scoring
 

@@ -27,6 +27,8 @@ class LLMCallResult:
     completion_tokens: int
     total_tokens: int
     token_is_estimated: bool
+    response_id: str | None = None
+    response_status: str | None = None
     raw_response: dict[str, Any] | None = None
 
 
@@ -40,14 +42,44 @@ class BaseAdapter:
         api_key: str | None,
         model: str,
         messages: list[dict[str, str]],
-        max_tokens: int = 64,
+        max_tokens: int | None = 64,
+        temperature: float | None = None,
         timeout_seconds: float = 30000.0,
     ) -> LLMCallResult:
         raise NotImplementedError
 
+    def respond(
+        self,
+        *,
+        base_url: str,
+        api_key: str | None,
+        model: str,
+        input_items: list[dict[str, Any]],
+        previous_response_id: str | None = None,
+        max_tokens: int | None = 64,
+        temperature: float | None = None,
+        store: bool = True,
+        timeout_seconds: float = 30000.0,
+    ) -> LLMCallResult:
+        raise LLMProviderError("unsupported_api_protocol", f"Provider {self.provider} does not support Responses API.")
 
 def _estimate_message_tokens(messages: list[dict[str, str]]) -> int:
     return sum(estimate_tokens(message.get("content", "")) for message in messages)
+
+
+def _estimate_response_input_tokens(input_items: list[dict[str, Any]]) -> int:
+    total = 0
+    for item in input_items:
+        content = item.get("content")
+        if isinstance(content, str):
+            total += estimate_tokens(content)
+            continue
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict):
+                total += estimate_tokens(str(part.get("text") or ""))
+    return total
 
 
 class OpenAICompatibleAdapter(BaseAdapter):
@@ -61,6 +93,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
         model: str,
         messages: list[dict[str, str]],
         max_tokens: int = 64,
+        temperature: float | None = None,
         timeout_seconds: float = 30000.0,
     ) -> LLMCallResult:
         url = base_url.rstrip("/")
@@ -72,9 +105,10 @@ class OpenAICompatibleAdapter(BaseAdapter):
         payload = {
             "model": model,
             "messages": messages,
-            "temperature": 0,
             "max_tokens": max_tokens,
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
         started = time.perf_counter()
         try:
             with httpx.Client(timeout=timeout_seconds) as client:
@@ -116,7 +150,6 @@ class OpenAICompatibleAdapter(BaseAdapter):
             raw_response=data,
         )
 
-
 class DoubaoAdapter(OpenAICompatibleAdapter):
     provider = "doubao"
 
@@ -128,6 +161,7 @@ class DoubaoAdapter(OpenAICompatibleAdapter):
         model: str,
         messages: list[dict[str, str]],
         max_tokens: int = 64,
+        temperature: float | None = None,
         timeout_seconds: float = 30000.0,
     ) -> LLMCallResult:
         normalized = base_url.rstrip("/")
@@ -139,7 +173,80 @@ class DoubaoAdapter(OpenAICompatibleAdapter):
             model=model,
             messages=messages,
             max_tokens=max_tokens,
+            temperature=temperature,
             timeout_seconds=timeout_seconds,
+        )
+
+    def respond(
+        self,
+        *,
+        base_url: str,
+        api_key: str | None,
+        model: str,
+        input_items: list[dict[str, Any]],
+        previous_response_id: str | None = None,
+        max_tokens: int | None = 64,
+        temperature: float | None = None,
+        store: bool = True,
+        timeout_seconds: float = 30000.0,
+    ) -> LLMCallResult:
+        normalized = base_url.rstrip("/")
+        if normalized.endswith("/api"):
+            normalized = f"{normalized}/v3"
+        url = normalized if normalized.endswith("/responses") else f"{normalized}/responses"
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload: dict[str, Any] = {
+            "model": model,
+            "input": input_items,
+            "store": store,
+        }
+        if max_tokens is not None:
+            payload["max_output_tokens"] = max_tokens
+        if previous_response_id:
+            payload["previous_response_id"] = previous_response_id
+        if temperature is not None:
+            payload["temperature"] = temperature
+        started = time.perf_counter()
+        try:
+            with httpx.Client(timeout=timeout_seconds) as client:
+                response = client.post(url, headers=headers, json=payload)
+        except httpx.TimeoutException as exc:
+            raise LLMProviderError("provider_timeout", "Model provider timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise LLMProviderError("provider_unreachable", str(exc)) from exc
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        if response.status_code >= 400:
+            raise LLMProviderError(
+                "provider_http_error",
+                _error_message(response),
+                status_code=response.status_code,
+            )
+        data = response.json()
+        content = _response_output_text(data)
+        usage = data.get("usage") or {}
+        prompt_tokens = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or 0)
+        estimated = False
+        if total_tokens <= 0:
+            estimated = True
+            prompt_tokens = _estimate_response_input_tokens(input_items)
+            completion_tokens = estimate_tokens(content)
+            total_tokens = prompt_tokens + completion_tokens
+        return LLMCallResult(
+            content=content,
+            provider=self.provider,
+            model=model,
+            latency_ms=latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            token_is_estimated=estimated,
+            response_id=str(data.get("id") or "") or None,
+            response_status=str(data.get("status") or "") or None,
+            raw_response=data,
         )
 
 
@@ -154,6 +261,7 @@ class OllamaAdapter(BaseAdapter):
         model: str,
         messages: list[dict[str, str]],
         max_tokens: int = 64,
+        temperature: float | None = None,
         timeout_seconds: float = 30000.0,
     ) -> LLMCallResult:
         url = base_url.rstrip("/")
@@ -165,6 +273,8 @@ class OllamaAdapter(BaseAdapter):
             "stream": False,
             "options": {"num_predict": max_tokens},
         }
+        if temperature is not None:
+            payload["options"]["temperature"] = temperature
         started = time.perf_counter()
         try:
             with httpx.Client(timeout=timeout_seconds) as client:
@@ -202,7 +312,6 @@ class OllamaAdapter(BaseAdapter):
             raw_response=data,
         )
 
-
 def get_adapter(provider: str) -> BaseAdapter:
     if provider == "openai_compatible":
         return OpenAICompatibleAdapter()
@@ -222,3 +331,17 @@ def _error_message(response: httpx.Response) -> str:
     if isinstance(error, dict):
         return str(error.get("message") or error)
     return str(error or data)[:500]
+
+
+def _response_output_text(data: dict[str, Any]) -> str:
+    direct = data.get("output_text")
+    if isinstance(direct, str):
+        return direct
+    values: list[str] = []
+    for item in data.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for part in item.get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                values.append(part["text"])
+    return "".join(values)

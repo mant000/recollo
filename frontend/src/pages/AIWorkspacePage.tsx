@@ -6,6 +6,7 @@ import { FolderTreeView } from "../features/file-explorer/FolderTreeView";
 import { getFolderDetail, getFolderTree, refreshFolderScope } from "../features/file-explorer/api";
 import type { FolderDetailResult, FolderNode } from "../features/file-explorer/types";
 import { downloadFile, getAllFileChunks, getFileContent, getFileDetail, listFiles, processFile, uploadFiles } from "../features/files/api";
+import { SUPPORTED_UPLOAD_ACCEPT } from "../features/files/types";
 import type { EvidenceChunk, FileContentResult, HostedFile } from "../features/files/types";
 import type { User } from "../features/auth/types";
 import { getTaskDetail } from "../features/tasks/api";
@@ -44,7 +45,7 @@ const ASK_STAGE_DETAILS: Record<string, string> = {
   context_assembly: "后端按文档卡选中的文件读取原文 chunk，整理成可回答的源包并保留稳定 chunk 编号。",
   llm_context_budgeting: "检查提示词、知识上下文和输出预算，判断当前上下文是否能安全进入模型调用。",
   global_knowledge_reading: "仅在模型要求全量阅读或上下文超限时，按安全批次阅读知识库并形成可审计阅读账本。",
-  final_answer_generation: "基于已组织的知识上下文或阅读账本生成回答。",
+  final_answer_generation: "基于已读取的完整原文生成回答。",
   evidence_verification: "核验直接事实、推导结论和模型补充，确认对应证据来源。",
   source_marker_binding: "把参与回答和推导的证据 chunk 绑定成前端可点击来源标记。",
   completed: "回答、证据核验和来源标记已经完成。",
@@ -505,10 +506,18 @@ export function AIWorkspacePage({ user }: AIWorkspacePageProps) {
           <span className="hidden truncate text-xs text-zinc-400 sm:block">{selectedFolder?.display_path ?? "Workspace Root"}</span>
         </div>
         <div className="flex items-center gap-2">
-          <input ref={fileInputRef} className="hidden" multiple type="file" onChange={handleFileInput} />
+          <input
+            ref={fileInputRef}
+            className="hidden"
+            accept={SUPPORTED_UPLOAD_ACCEPT}
+            multiple
+            type="file"
+            onChange={handleFileInput}
+          />
           <input
             ref={folderInputRef}
             className="hidden"
+            accept={SUPPORTED_UPLOAD_ACCEPT}
             multiple
             type="file"
             onChange={handleFileInput}

@@ -19,6 +19,7 @@ from app.modules.files.models import File
 from app.modules.parsing.models import Chunk
 from app.modules.parsing.models import FileDocument
 from app.modules.tasks.models import Task
+from app.modules.tasks.service import run_task
 from app.modules.tasks.service import run_next_task
 
 
@@ -158,3 +159,76 @@ def test_parse_task_marks_scanned_pdf_unextractable(
     assert document.parse_status == "skipped"
     assert document.chunk_count == 0
     assert document.parse_warnings[0]["code"] == "scanned_or_empty_pdf"
+
+
+def test_chunk_long_text_fields_do_not_have_btree_indexes() -> None:
+    index_names = {index.name for index in Chunk.__table__.indexes}
+
+    assert "ix_chunks_title_path" not in index_names
+    assert "ix_chunks_content" not in index_names
+    assert "ix_chunks_normalized_content" not in index_names
+    assert "ix_chunks_search_text" not in index_names
+
+
+def test_parse_flush_failure_marks_task_and_file_failed(
+    client: TestClient,
+    db_session: Session,
+    settings: Settings,
+    monkeypatch,
+) -> None:
+    init_admin(client)
+    upload = client.post(
+        "/api/v1/files/upload",
+        files=[("files", ("failure.txt", b"content", "text/plain"))],
+    )
+    assert upload.status_code == 200
+    file_id = upload.json()["files"][0]["id"]
+    file = db_session.get(File, file_id)
+    assert file is not None
+
+    task = Task(
+        task_type="parse",
+        status="running",
+        priority=100,
+        file_id=file.id,
+        user_id=file.uploaded_by,
+        payload={"file_id": file.id},
+        progress=5,
+        retry_count=0,
+        max_retries=3,
+    )
+    file.file_status = "converting"
+    file.convert_status = "running"
+    db_session.add(task)
+    db_session.commit()
+
+    def fail_during_flush(db: Session, *, file: File, settings: Settings) -> FileDocument:
+        documents = [
+            FileDocument(
+                file_id=file.id,
+                parser_name="test",
+                parser_version="1",
+                parse_status="succeeded",
+                language="unknown",
+            )
+            for _ in range(2)
+        ]
+        db.add_all(documents)
+        db.flush()
+        return documents[0]
+
+    monkeypatch.setattr("app.modules.tasks.service.parse_file", fail_during_flush)
+    result = run_task(db_session, task=task, settings=settings)
+    db_session.commit()
+    db_session.expire_all()
+
+    stored_task = db_session.get(Task, result.id)
+    stored_file = db_session.get(File, file.id)
+    assert stored_task is not None
+    assert stored_task.status == "failed"
+    assert stored_task.error_code == "parse_exception"
+    assert stored_task.error_message
+    assert len(stored_task.error_message) <= 4000
+    assert stored_file is not None
+    assert stored_file.file_status == "failed"
+    assert stored_file.convert_status == "failed"
