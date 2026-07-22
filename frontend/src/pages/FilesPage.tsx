@@ -3,7 +3,6 @@ import { DragEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { FolderTreeView } from "../features/file-explorer/FolderTreeView";
 import { deleteFolder, getFolderDetail, getFolderTree, refreshFolderScope } from "../features/file-explorer/api";
 import type { FolderDetailResult, FolderNode } from "../features/file-explorer/types";
-import { UPLOAD_ACCEPT } from "../features/files/constants";
 import {
   deleteFile,
   downloadFile,
@@ -297,12 +296,13 @@ export function FilesPage({ user }: FilesPageProps) {
         >
           <input
             className="hidden"
+            accept={SUPPORTED_UPLOAD_ACCEPT}
             multiple
             type="file"
             onChange={(event) => addSelected(Array.from(event.currentTarget.files ?? []))}
           />
           <span className="text-base font-medium">Drop files here or choose files</span>
-          <span className="mt-2 text-sm text-zinc-500">Files are placed at Workspace Root unless uploaded as a folder. Supports common docs, images, and videos like PNG, JPG, MP4, MOV, and WEBM.</span>
+          <span className="mt-2 text-sm text-zinc-500">Files are placed at Workspace Root unless uploaded as a folder.</span>
         </label>
 
         <div className="rounded-md border border-zinc-200 bg-white p-4">
@@ -329,6 +329,7 @@ export function FilesPage({ user }: FilesPageProps) {
           <input
             ref={folderInputRef}
             className="hidden"
+            accept={SUPPORTED_UPLOAD_ACCEPT}
             multiple
             type="file"
             onChange={(event) => addSelected(Array.from(event.currentTarget.files ?? []))}

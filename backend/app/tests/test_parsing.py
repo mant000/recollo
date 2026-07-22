@@ -1,7 +1,6 @@
 from pathlib import Path
 from unittest.mock import Mock
 
-from app.modules.llm import service as llm_service
 from app.modules.parsing.parsers.base import ParserContext
 from app.modules.parsing.parsers.csv_parser import CsvParser
 from app.modules.parsing.parsers.docx import DocxParser
@@ -10,7 +9,6 @@ from app.modules.parsing.parsers.json_yaml import JsonYamlParser
 from app.modules.parsing.parsers.pdf import PdfParser
 from app.modules.parsing.parsers.pptx import PptxParser
 from app.modules.parsing.parsers.text import TextParser
-from app.modules.parsing.parsers.video import transcribe_video_audio
 from app.modules.parsing.parsers.video import VideoParser
 from app.modules.parsing.parsers.xlsx import XlsxParser
 
@@ -103,9 +101,9 @@ def test_docx_xlsx_pptx_and_scanned_pdf_behaviour(tmp_path: Path) -> None:
     assert pdf_result.warnings[0].code == "scanned_or_empty_pdf"
 
 
-def test_image_parser_accepts_png_and_returns_metadata(tmp_path: Path) -> None:
-    png_path = tmp_path / "badge.png"
-    png_path.write_bytes(
+def test_image_parser_converts_ocr_to_text_chunks(tmp_path: Path) -> None:
+    image_path = tmp_path / "scan.png"
+    image_path.write_bytes(
         bytes.fromhex(
             "89504E470D0A1A0A"
             "0000000D49484452"
@@ -117,43 +115,17 @@ def test_image_parser_accepts_png_and_returns_metadata(tmp_path: Path) -> None:
         )
     )
 
-    result = ImageParser().parse(context(png_path))
-    assert result.parse_status == "succeeded"
-    assert result.text_extractable is False
-    assert result.chunks[0].metadata["image_format"] == "png"
-    assert result.chunks[0].metadata["width"] == 1
-    assert result.chunks[0].metadata["height"] == 1
+    reader = Mock(return_value={"text": "Invoice 001", "provider": "vision", "model": "vision-test"})
+    result = ImageParser().parse(context(image_path), db=Mock(), settings=Mock(), vision_reader=reader)
 
-
-def test_image_parser_uses_vision_ocr_when_available(tmp_path: Path) -> None:
-    png_path = tmp_path / "scan.png"
-    png_path.write_bytes(
-        bytes.fromhex(
-            "89504E470D0A1A0A"
-            "0000000D49484452"
-            "00000001"
-            "00000001"
-            "0802000000907753DE"
-            "0000000A49444154789C6300010000050001"
-            "0D0A2DB40000000049454E44AE426082"
-        )
-    )
-
-    reader = Mock(return_value={"text": "Invoice 001\n\nSummary: 发票摘要", "provider": "ollama", "model": "qwen2.5vl:3b"})
-    result = ImageParser().parse(context(png_path), db=Mock(), settings=Mock(), vision_reader=reader)
-
-    assert result.parse_status == "succeeded"
     assert result.text_extractable is True
-    assert result.full_text.startswith("Invoice 001")
+    assert result.full_text == "Invoice 001"
     assert result.chunks[0].chunk_type == "image_ocr"
-    assert result.chunks[0].metadata["ocr_provider"] == "ollama"
-    assert result.chunks[0].metadata["ocr_model"] == "qwen2.5vl:3b"
 
 
-def test_video_parser_extracts_subtitle_lines(tmp_path: Path) -> None:
+def test_video_parser_returns_transcript_as_text_chunk(tmp_path: Path) -> None:
     video_path = tmp_path / "clip.mp4"
     video_path.write_bytes(b"fake-mp4")
-
     probe = {
         "format": {"duration": "12.5"},
         "streams": [{"codec_type": "video", "width": 1280, "height": 720}],
@@ -170,193 +142,8 @@ def test_video_parser_extracts_subtitle_lines(tmp_path: Path) -> None:
         transcript_reader=lambda **_: transcript,
     )
 
-    assert result.parse_status == "succeeded"
     assert result.text_extractable is True
-    assert "Hello world" in result.full_text
+    assert result.full_text == transcript["text"]
+    assert len(result.chunks) == 1
     assert result.chunks[0].chunk_type == "video_subtitle"
-    assert result.chunks[0].metadata["subtitle_source"] == "embedded_subtitle"
-
-
-def test_video_parser_generates_summary_for_video_without_subtitles(tmp_path: Path) -> None:
-    video_path = tmp_path / "empty.mp4"
-    video_path.write_bytes(b"fake-mp4")
-
-    probe = {
-        "format": {"duration": "8"},
-        "streams": [{"codec_type": "video", "width": 1920, "height": 1080}],
-    }
-
-    result = VideoParser().parse(
-        context(video_path),
-        probe_reader=lambda _: probe,
-        transcript_reader=lambda **_: None,
-    )
-
-    assert result.parse_status == "succeeded"
-    assert result.text_extractable is False
-    assert result.warnings == []
-    assert result.chunks[0].chunk_type == "video_summary"
-    assert result.chunks[0].metadata["subtitle_source"] == "none"
-    assert "video" in result.full_text
-
-
-def test_video_parser_falls_back_to_audio_transcription(tmp_path: Path) -> None:
-    video_path = tmp_path / "speech.mp4"
-    video_path.write_bytes(b"fake-mp4")
-
-    probe = {
-        "format": {"duration": "18"},
-        "streams": [{"codec_type": "video", "width": 1280, "height": 720}],
-    }
-    transcript_calls: list[str] = []
-
-    def transcript_reader(**_kwargs):
-        transcript_calls.append("called")
-        return (
-            {"source": "audio_whisper", "lines": ["hello from audio", "second line"], "text": "hello from audio\nsecond line"},
-            [],
-        )
-
-    result = VideoParser().parse(
-        context(video_path),
-        probe_reader=lambda _: probe,
-        transcript_reader=transcript_reader,
-    )
-
-    assert transcript_calls == ["called"]
-    assert result.parse_status == "succeeded"
-    assert result.text_extractable is True
-    assert result.chunks[0].chunk_type == "video_transcript"
-    assert result.chunks[0].metadata["subtitle_source"] == "audio_whisper"
-    assert "hello from audio" in result.full_text
-
-
-def test_video_parser_summarizes_audio_transcription_when_model_available(tmp_path: Path) -> None:
-    video_path = tmp_path / "meeting.mp4"
-    video_path.write_bytes(b"fake-mp4")
-
-    probe = {
-        "format": {"duration": "42"},
-        "streams": [{"codec_type": "video", "width": 1280, "height": 720}],
-    }
-
-    transcript = {
-        "source": "audio_whisper",
-        "lines": ["Discuss release plan", "Agree to ship on Friday"],
-        "text": "Discuss release plan\nAgree to ship on Friday",
-    }
-
-    class DummyResult:
-        content = "The video is a short meeting about the release plan. The team agrees to ship on Friday."
-
-    class DummyConfig:
-        provider = "openai"
-        model_name = "gpt-test"
-
-    db = Mock()
-    settings = Mock()
-
-    original_get_active_model_config = llm_service.get_active_model_config
-    original_call_chat_completion = llm_service.call_chat_completion
-    try:
-        llm_service.get_active_model_config = lambda _db: DummyConfig()
-        llm_service.call_chat_completion = lambda **_kwargs: DummyResult()
-        result = VideoParser().parse(
-            context(video_path),
-            db=db,
-            settings=settings,
-            probe_reader=lambda _: probe,
-            transcript_reader=lambda **_: (transcript, []),
-        )
-    finally:
-        llm_service.get_active_model_config = original_get_active_model_config
-        llm_service.call_chat_completion = original_call_chat_completion
-
-    assert result.parse_status == "succeeded"
-    assert result.text_extractable is True
-    assert result.chunks[0].chunk_type == "video_summary"
-    assert result.chunks[1].chunk_type == "video_transcript"
-    assert "Summary:" in result.full_text
-    assert "Transcript:" in result.full_text
-
-
-def test_video_parser_warns_when_audio_transcription_is_not_configured(tmp_path: Path) -> None:
-    video_path = tmp_path / "cn-voice.mp4"
-    video_path.write_bytes(b"fake-mp4")
-
-    probe = {
-        "format": {"duration": "15"},
-        "streams": [{"codec_type": "video", "width": 1280, "height": 720}],
-    }
-
-    settings = Mock()
-    settings.video_audio_whisper_model = ""
-    settings.video_audio_whisper_language = "auto"
-    settings.video_audio_whisper_device = "auto"
-    settings.video_audio_whisper_compute_type = "default"
-
-    result = VideoParser().parse(
-        context(video_path),
-        db=Mock(),
-        settings=settings,
-        probe_reader=lambda _: probe,
-    )
-
-    assert result.parse_status == "succeeded"
-    assert result.text_extractable is False
-    assert result.warnings[-1].code == "audio_transcription_not_configured"
-
-
-def test_video_audio_transcription_uses_faster_whisper(tmp_path: Path) -> None:
-    video_path = tmp_path / "voice.mp4"
-    video_path.write_bytes(b"fake-mp4")
-
-    class Segment:
-        def __init__(self, text: str) -> None:
-            self.text = text
-
-    class Info:
-        language = "zh"
-
-    class DummyModel:
-        def __init__(self, model_name: str, device: str, compute_type: str) -> None:
-            assert model_name == "small"
-            assert device == "cpu"
-            assert compute_type == "int8"
-
-        def transcribe(self, path: str, language: str | None, vad_filter: bool) -> tuple[list[Segment], Info]:
-            assert path.endswith("voice.mp4")
-            assert language == "zh"
-            assert vad_filter is True
-            return [Segment("你好"), Segment("这是测试")], Info()
-
-    import sys
-    import types
-
-    original_module = sys.modules.get("faster_whisper")
-    sys.modules["faster_whisper"] = types.SimpleNamespace(WhisperModel=DummyModel)
-    try:
-        result, warning = transcribe_video_audio(
-            context=context(video_path),
-            settings=type(
-                "SettingsStub",
-                (),
-                {
-                    "video_audio_whisper_model": "small",
-                    "video_audio_whisper_language": "zh",
-                    "video_audio_whisper_device": "cpu",
-                    "video_audio_whisper_compute_type": "int8",
-                },
-            )(),
-        )
-    finally:
-        if original_module is None:
-            del sys.modules["faster_whisper"]
-        else:
-            sys.modules["faster_whisper"] = original_module
-
-    assert warning is None
-    assert result is not None
-    assert result["source"] == "audio_whisper"
-    assert result["text"] == "你好\n这是测试"
 

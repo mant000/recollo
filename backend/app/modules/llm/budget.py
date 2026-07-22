@@ -34,7 +34,7 @@ def estimate_json_tokens(value: Any) -> int:
     return estimate_text_tokens(json.dumps(value, ensure_ascii=False))
 
 
-def estimate_message_tokens(messages: list[dict[str, Any]]) -> int:
+def estimate_message_tokens(messages: list[dict[str, str]]) -> int:
     total = 0
     for message in messages:
         total += 4

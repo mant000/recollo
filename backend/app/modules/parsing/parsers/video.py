@@ -95,34 +95,7 @@ class VideoParser(BaseParser):
                 "ocr_provider": transcript.get("provider"),
                 "ocr_model": transcript.get("model"),
             }
-            summary_text = ""
-            if transcript_source == "audio_whisper" and db is not None and settings is not None:
-                try:
-                    summary_text = summarize_video_transcript(
-                        context=context,
-                        transcript_text=full_text,
-                        db=db,
-                        settings=settings,
-                    )
-                except LLMProviderError as exc:
-                    warnings.append(ParseWarning(code=exc.code, message=exc.message))
-                except Exception as exc:
-                    warnings.append(ParseWarning(code="video_summary_failed", message=str(exc)))
-            chunks = []
-            if summary_text:
-                chunks.append(
-                    ParserChunk(
-                        chunk_type="video_summary",
-                        title_path=title,
-                        content=summary_text,
-                        quality="normal",
-                        metadata={
-                            **metadata,
-                            "summary_source": "llm",
-                        },
-                    )
-                )
-            chunks.append(
+            chunks = [
                 ParserChunk(
                     chunk_type="video_transcript" if transcript_source == "audio_whisper" else "video_subtitle",
                     title_path=title,
@@ -130,9 +103,7 @@ class VideoParser(BaseParser):
                     quality="normal",
                     metadata=metadata,
                 )
-            )
-            if summary_text:
-                full_text = f"Summary:\n{summary_text}\n\nTranscript:\n{full_text}"
+            ]
             return ParserResult(
                 parser_name=self.name,
                 parser_version=self.version,
@@ -484,57 +455,6 @@ def read_subtitle_text_from_frame(frame_path: Path, *, db: Session, settings: Se
     if lowered == "no_subtitle" or any(pattern in lowered for pattern in NO_SUBTITLE_PATTERNS):
         return ""
     return text
-
-
-def summarize_video_transcript(
-    *,
-    context: ParserContext,
-    transcript_text: str,
-    db: Session,
-    settings: Settings,
-) -> str:
-    clean_text = transcript_text.strip()
-    if not clean_text:
-        return ""
-    config = llm_service.get_active_model_config(db)
-    if not config:
-        return ""
-    prompt = build_video_summary_prompt(context=context, transcript_text=clean_text)
-    result = llm_service.call_chat_completion(
-        config=config,
-        messages=prompt,
-        settings=settings,
-        max_tokens=240,
-    )
-    return normalize_summary_text(result.content)
-
-
-def build_video_summary_prompt(*, context: ParserContext, transcript_text: str) -> list[dict[str, str]]:
-    return [
-        {
-            "role": "system",
-            "content": (
-                "You summarize video audio transcripts for retrieval. "
-                "Write a concise factual summary in the transcript language. "
-                "Do not invent details. Mention the main topic, speakers or roles if obvious, and key actions or decisions."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"File: {context.file_name}\n"
-                "Create a short summary of this video transcript in 3-5 sentences.\n\n"
-                f"Transcript:\n{transcript_text}"
-            ),
-        },
-    ]
-
-
-def normalize_summary_text(text: str) -> str:
-    normalized = text.replace("\r\n", "\n").strip()
-    normalized = re.sub(r"^```(?:text|markdown)?\s*", "", normalized, flags=re.IGNORECASE)
-    normalized = re.sub(r"\s*```$", "", normalized)
-    return normalized.strip()
 
 
 def normalize_frame_subtitle(text: str) -> str:

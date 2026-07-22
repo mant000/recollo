@@ -42,8 +42,9 @@ class BaseAdapter:
         base_url: str,
         api_key: str | None,
         model: str,
-        messages: list[dict[str, str]],
-        max_tokens: int = 64,
+        messages: list[dict[str, Any]],
+        max_tokens: int | None = 64,
+        temperature: float | None = None,
         timeout_seconds: float = 30000.0,
     ) -> LLMCallResult:
         raise NotImplementedError
@@ -63,8 +64,29 @@ class BaseAdapter:
     ) -> LLMCallResult:
         raise LLMProviderError("unsupported_api_protocol", f"Provider {self.provider} does not support Responses API.")
 
+def _extract_text_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if "text" in content:
+            return _extract_text_content(content["text"])
+        if "content" in content:
+            return _extract_text_content(content["content"])
+        return ""
+    if isinstance(content, (list, tuple)):
+        return "".join(_extract_text_content(part) for part in content)
+    return ""
+
+
 def _estimate_message_tokens(messages: list[dict[str, Any]]) -> int:
-    return sum(estimate_tokens(message.get("content", "")) for message in messages)
+    return sum(estimate_tokens(_extract_text_content(message.get("content", ""))) for message in messages)
+
+
+def _estimate_response_input_tokens(input_items: list[dict[str, Any]]) -> int:
+    total = 0
+    for item in input_items:
+        total += estimate_tokens(_extract_text_content(item.get("content", "")))
+    return total
 
 
 class OpenAICompatibleAdapter(BaseAdapter):
@@ -89,8 +111,7 @@ class OpenAICompatibleAdapter(BaseAdapter):
             headers["Authorization"] = f"Bearer {api_key}"
         payload = {
             "model": model,
-            "messages": messages,
-            "temperature": 0,
+            "messages": [_openai_message(message) for message in messages],
             "max_tokens": max_tokens,
         }
         if temperature is not None:
@@ -311,20 +332,24 @@ def get_adapter(provider: str) -> BaseAdapter:
 def _openai_message(message: dict[str, Any]) -> dict[str, Any]:
     text = _extract_text_content(message.get("content"))
     image_bytes = message.get("image_bytes")
-    mime_type = message.get("image_mime_type")
     if not isinstance(image_bytes, (bytes, bytearray)):
         return {"role": message.get("role"), "content": text}
     return {
         "role": message.get("role"),
         "content": [
             {"type": "text", "text": text},
-            {"type": "image_url", "image_url": {"url": _image_data_url(bytes(image_bytes), mime_type)}},
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": _image_data_url(bytes(image_bytes), message.get("image_mime_type")),
+                },
+            },
         ],
     }
 
 
 def _ollama_message(message: dict[str, Any]) -> dict[str, Any]:
-    payload = {
+    payload: dict[str, Any] = {
         "role": message.get("role"),
         "content": _extract_text_content(message.get("content")),
     }
@@ -332,6 +357,12 @@ def _ollama_message(message: dict[str, Any]) -> dict[str, Any]:
     if isinstance(image_bytes, (bytes, bytearray)):
         payload["images"] = [base64.b64encode(bytes(image_bytes)).decode("ascii")]
     return payload
+
+
+def _image_data_url(image_bytes: bytes, mime_type: Any) -> str:
+    normalized_mime = mime_type if isinstance(mime_type, str) and mime_type.startswith("image/") else "image/png"
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    return f"data:{normalized_mime};base64,{encoded}"
 
 
 def _error_message(response: httpx.Response) -> str:

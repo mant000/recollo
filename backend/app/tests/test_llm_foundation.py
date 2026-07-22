@@ -232,6 +232,16 @@ def test_call_chat_completion_sends_temperature_when_configured(
     assert captured["payload"]["temperature"] == 1
 
 
+def test_extract_text_content_supports_structured_parts() -> None:
+    content = [
+        {"type": "text", "text": "hello "},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        {"type": "output_text", "text": "world"},
+    ]
+
+    assert llm_adapters._extract_text_content(content) == "hello world"
+
+
 def test_call_chat_completion_uses_doubao_responses_protocol(
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
@@ -554,3 +564,19 @@ def test_raw_ask_calls_active_model_without_sources(
     assert usage is not None
     assert usage.success is True
     assert usage.total_tokens == 7
+
+
+def test_openai_message_encodes_media_only_at_adapter_boundary() -> None:
+    message = llm_adapters._openai_message(
+        {
+            "role": "user",
+            "content": "Read this image.",
+            "image_bytes": b"image-bytes",
+            "image_mime_type": "image/png",
+        }
+    )
+
+    assert message["role"] == "user"
+    assert message["content"][0] == {"type": "text", "text": "Read this image."}
+    assert message["content"][1]["type"] == "image_url"
+    assert message["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")

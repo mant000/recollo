@@ -130,8 +130,7 @@ def extract_text_with_vision_model(
             "role": "system",
             "content": (
                 "You perform OCR and visual document reading for uploaded files. "
-                "Return only the extracted text in reading order. "
-                "If the image contains readable content, add one short Chinese summary at the end beginning with 'Summary:'."
+                "Return only the extracted text or a concise factual description in reading order."
             ),
         },
         {
