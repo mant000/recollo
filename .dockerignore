@@ -1,0 +1,17 @@
+.git
+.github
+.idea
+.vs
+.vscode
+.env
+.tmp
+.venv
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/dist
+**/node_modules
+data/*
+!data/.gitkeep
+docs
+*.log

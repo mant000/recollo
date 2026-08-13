@@ -10,10 +10,13 @@ COPY backend/pyproject.toml /app/pyproject.toml
 COPY backend/app /app/app
 COPY backend/alembic.ini /app/alembic.ini
 COPY backend/alembic /app/alembic
+COPY docker/entrypoint.backend.sh /usr/local/bin/recollo-entrypoint
 
 RUN pip install --no-cache-dir .
+RUN chmod +x /usr/local/bin/recollo-entrypoint
 
 EXPOSE 8000
 
+ENTRYPOINT ["/usr/local/bin/recollo-entrypoint"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
